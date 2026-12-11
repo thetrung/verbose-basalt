@@ -6,6 +6,12 @@
 '   startup:   "INFO mock=1 text_prompt=1 engine=mock-0.1" then "READY 4096"
 '              (both skipped when env MOCK_NO_READY is set — READY-timeout
 '              test), plus one stderr line "mock engine up".
+'   prompt modes (deterministic, no env state — a restarted engine must
+'   behave differently, which env flags cannot express per-process):
+'              prompt containing "CRASHME" -> SIGKILL self after PT/PP;
+'              prompt containing "HANGME"  -> go silent 10 s (a working
+'              supervisor's silence watchdog kills us far sooner; if it
+'              does not, we resume and finish cleanly).
 '   GENT line: "GENT <max_new> [k=v ...] <nbytes>" followed by nbytes of raw
 '              prompt. max_new > 1000 answers an ERR context_overflow line;
 '              otherwise "PT 0 <max_new>", "PP <nbytes> <nbytes>", then up to
@@ -26,6 +32,12 @@ Declare Function close(fd As Integer) As Integer
 Declare Function _exit(code As Integer) As Integer
 Declare Function getenv(name As Pointer) As Pointer
 Declare Function strlen(s As Pointer) As Long
+Declare Function kill(pid As Integer, sig As Integer) As Integer
+Declare Function getpid() As Integer
+
+' Last received GENT prompt (static so the scan helper can see it).
+Private Static g_prompt(4096) As Byte
+Private Static g_promptLen As Long = 0
 
 ' --- low-level output (all stdout goes through write(1, ...); every line
 ' carries its LF — the parent's reader waits for one) ---
@@ -180,6 +192,31 @@ Private Function MockLastNum(line As Pointer) As Long
   Return v
 End Function
 
+' Does the last received prompt (g_prompt[0..g_promptLen)) contain needle?
+Private Function MockPromptFind(needle As Pointer) As Boolean
+  Dim nlen As Long = strlen(needle)
+  If nlen <= 0 Then
+    Return False
+  End If
+  Dim i As Long = 0
+  While (i + nlen) <= g_promptLen Do
+    Dim hit As Boolean = True
+    Dim j As Long = 0
+    While j < nlen Do
+      If g_prompt(i + j) <> needle(j) Then
+        hit = False
+        Break
+      End If
+      j = j + 1
+    End While
+    If hit Then
+      Return True
+    End If
+    i = i + 1
+  End While
+  Return False
+End Function
+
 ' Is the line exactly "QUIT"?
 Private Function MockIsQuit(line As Pointer) As Boolean
   Return (line(0) = 81) And (line(1) = 85) And (line(2) = 73) And (line(3) = 84) And (line(4) = 0)
@@ -194,7 +231,7 @@ Public Function main() As Integer
   ' --- startup: one stderr line, then INFO + READY (skippable) ---
   Dim sefd As Integer = open("/dev/stderr", 1, 0)
   If sefd >= 0 Then
-    write(sefd, "mock engine up", 15)
+    write(sefd, "mock engine up", 14)  ' 14 chars — no NUL terminator leak
     Dim nlbuf(8) As Byte
     nlbuf(0) = 10
     write(sefd, AddressOf(nlbuf(0)), 1)
@@ -209,7 +246,6 @@ Public Function main() As Integer
   ' --- control loop ---
   Dim line(512) As Byte
   Dim out(512) As Byte
-  Dim prompt(4096) As Byte
   While True Do
     Dim ll As Long = MockReadLine(0, AddressOf(line(0)), 512)
     If ll < 0 Then
@@ -233,7 +269,8 @@ Public Function main() As Integer
         If nbytes > 4096 Then
           nbytes = 4096
         End If
-        MockReadExact(0, AddressOf(prompt(0)), nbytes)
+        MockReadExact(0, AddressOf(g_prompt(0)), nbytes)
+        g_promptLen = nbytes
         If maxNew > 1000 Then
           Dim epos As Long = 0
           epos = MockPutStr(AddressOf(out(0)), epos, "ERR context_overflow prompt=8 max_new=")
@@ -255,6 +292,15 @@ Public Function main() As Integer
           ppos = MockPutNum(AddressOf(out(0)), ppos, nbytes)
           out(ppos) = 10
           MockFlush(AddressOf(out(0)), ppos + 1)
+          ' M2 crash/hang modes, triggered by the PROMPT (deterministic
+          ' across restarts — env flags cannot be): "CRASHME" in the prompt
+          ' SIGKILLs this process after PT/PP; "HANGME" goes silent 10 s.
+          If MockPromptFind("CRASHME") Then
+            kill(getpid(), 9)
+          End If
+          If MockPromptFind("HANGME") Then
+            usleep(10000000)
+          End If
           ' Decode: min(max_new, 5) tokens, 20 ms apart, STOP/QUIT
           ' checked between.
           Dim count As Long = 0

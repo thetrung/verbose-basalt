@@ -155,7 +155,7 @@ Test "engine: STOP ends an in-flight request early"
   Assert TStartMock(5000) = ENG_OK
   g_stopGenRc = -99
   Dim tid As Long = 0
-  Assert pthread_create(AddressOf(tid), 0, AddressOf(TStopGenWrapper), 0) = 0
+  Assert ThreadSpawn(AddressOf(TStopGenWrapper), 0, ByRef tid)
   ' Wait until the first token proves the decode is in flight, then STOP.
   Dim guard As Integer = 0
   While (g_tokCount = 0) And (guard < 1000) Do
@@ -165,7 +165,7 @@ Test "engine: STOP ends an in-flight request early"
   Assert g_tokCount >= 1
   usleep(25000)
   EngStopRequest()
-  Assert pthread_join(tid, 0) = 0
+  Assert ThreadJoin(tid, 0) = 0
   Assert g_stopGenRc = ENG_GEN_DONE
   Assert g_tokCount >= 1
   Assert g_tokCount <= 4  ' stopped early, not the full 5
@@ -185,4 +185,121 @@ Test "engine: exec failure reports died-early"
   argv(1) = 0
   Assert EngStart("/vb_nonexistent_engine_xyz", 0, AddressOf(argv(0)), g_logPath, 2000) = ENG_DIED_EARLY
   Assert Not EngIsReady()
+End Test
+
+' =============================================================================
+' M2: crash detection, restart policy, silence watchdog
+' =============================================================================
+
+' Clean slate for the next test: an aborted assert leaks a live engine
+' (and its watchdog) into the following test, so every M2 test starts here.
+' Crash/hang modes are prompt-triggered (CRASHME/HANGME) — no env state.
+Private Sub TCleanup()
+  Dim rc As Integer = EngQuit()
+  rc = unsetenv("MOCK_NO_READY")
+End Sub
+
+' Wait for the watchdog to perform `want` respawns — the honest restart
+' signal (EngIsReady() is stale-true between a crash and the watchdog).
+Private Function TWaitRestarts(want As Integer, guardMs As Integer) As Boolean
+  Dim guard As Integer = 0
+  While (EngRestartCount() < want) And (guard < guardMs) Do
+    usleep(50000)
+    guard = guard + 1
+  End While
+  Return EngRestartCount() >= want
+End Function
+
+' Wait until a (re)spawned engine reports READY; True within guardMs*50 ms.
+' Call only AFTER TWaitRestarts confirmed the respawn (the restart gap has
+' ready=0, so this cannot be fooled by the pre-crash stale flag).
+Private Function TWaitReady(guardMs As Integer) As Boolean
+  Dim guard As Integer = 0
+  While (Not EngIsReady()) And (guard < guardMs) Do
+    usleep(50000)
+    guard = guard + 1
+  End While
+  Return EngIsReady()
+End Function
+
+' Wait until the slot goes idle (watchdog gave up); True within guardMs*50 ms.
+Private Function TWaitIdle(guardMs As Integer) As Boolean
+  Dim guard As Integer = 0
+  While EngIsReady() And (guard < guardMs) Do
+    usleep(50000)
+    guard = guard + 1
+  End While
+  Return Not EngIsReady()
+End Function
+
+Test "engine: M2 crash mid-request fails it; restart policy respawns"
+  TCleanup()
+  EngSetRestartPolicy(1, 3)
+  Assert TStartMock(5000) = ENG_OK
+  ' First request: a CRASHME prompt makes the engine SIGKILL itself after PT/PP.
+  TResetEvents()
+  Assert EngGenerate(5, "CRASHME now", 10, AddressOf(TCallback)) = ENG_GEN_EOF
+  ' The watchdog (100 ms tick) respawns; wait for the respawn, then READY.
+  Assert TWaitRestarts(1, 100)
+  Assert TWaitReady(100)
+  Assert EngDeathCount() = 1
+  ' Second request on the respawned engine works (no CRASHME this time).
+  TResetEvents()
+  Assert EngGenerate(5, "hello there", 11, AddressOf(TCallback)) = ENG_GEN_DONE
+  Assert g_tokCount = 5
+  Assert EngQuit() = 0
+End Test
+
+Test "engine: M2 restart cap stops a crash-looping engine"
+  TCleanup()
+  EngSetRestartPolicy(1, 2)
+  Assert TStartMock(5000) = ENG_OK
+  ' Crash 1 -> restart 1.
+  Assert EngGenerate(5, "CRASHME a", 9, AddressOf(TCallback)) = ENG_GEN_EOF
+  Assert TWaitRestarts(1, 100)
+  Assert TWaitReady(100)
+  ' Crash 2 -> restart 2.
+  Assert EngGenerate(5, "CRASHME b", 9, AddressOf(TCallback)) = ENG_GEN_EOF
+  Assert TWaitRestarts(2, 100)
+  Assert TWaitReady(100)
+  ' Crash 3 -> cap reached (2 >= 2): the slot drops to idle, no respawn.
+  Assert EngGenerate(5, "CRASHME c", 9, AddressOf(TCallback)) = ENG_GEN_EOF
+  Assert TWaitIdle(100)
+  Assert EngDeathCount() = 3
+  Assert EngQuit() = -1  ' slot idle: nothing to quit (watchdog joined anyway)
+End Test
+
+Test "engine: M2 restart disabled: crash leaves the slot idle (lazy parity)"
+  TCleanup()
+  EngSetRestartPolicy(0, 0)
+  Assert TStartMock(5000) = ENG_OK
+  Assert EngGenerate(5, "CRASHME!", 8, AddressOf(TCallback)) = ENG_GEN_EOF
+  ' The watchdog reaps and drops the slot; no respawn (Python parity: the
+  ' serve layer restarts lazily on the next request).
+  Assert TWaitIdle(100)
+  Assert EngQuit() = -1
+  Assert EngDeathCount() = 1
+  ' A fresh start works again.
+  Assert TStartMock(5000) = ENG_OK
+  Assert EngGenerate(1, "x", 1, AddressOf(TCallback)) = ENG_GEN_DONE
+  Assert EngQuit() = 0
+End Test
+
+Test "engine: M2 silence watchdog kills a hung engine"
+  TCleanup()
+  EngSetRestartPolicy(0, 0)
+  EngSetSilenceTimeoutMs(300)
+  Assert TStartMock(5000) = ENG_OK
+  ' A HANGME prompt makes the engine go silent; EngGenerate blocks ~300 ms,
+  ' then the watchdog SIGKILLs it and the request ends with EOF.
+  Dim rc As Integer = EngGenerate(5, "HANGME now", 9, AddressOf(TCallback))
+  Assert rc = ENG_GEN_EOF
+  Assert EngSilenced()
+  ' The watchdog reaps + drops the slot (policy off) on its 100 ms tick;
+  ' only after that is the recorded exit outcome meaningful.
+  Assert TWaitIdle(100)
+  Assert EngLastTermSig() = 9
+  Assert EngDeathCount() = 1
+  ' Restore defaults so later suites stay hermetic.
+  EngSetSilenceTimeoutMs(300000)
 End Test

@@ -23,9 +23,11 @@
 
 Include "process.vb"
 Include "sync.vb"
+Include "threads.vb"   ' ThreadSpawn/ThreadJoin — no more per-repo pthread FFI
 
-' Library version marker: 0 = skeleton, 1 = P0.2 M1 (engine supervisor core).
-Public Static BASALT_SERVE_VERSION As Long = 1
+' Library version marker: 0 = skeleton, 1 = P0.2 M1 (engine supervisor core),
+' 2 = P0.2 M2 (crash detection, restart policy, silence watchdog).
+Public Static BASALT_SERVE_VERSION As Long = 2
 
 ' Extra libc FFI (real symbols; duplicate Declare across units is legal).
 Declare Function read(fd As Integer, buf As Pointer, count As Long) As Long
@@ -36,13 +38,16 @@ Declare Function open(path As Pointer, flags As Integer, mode As Integer) As Int
 Declare Function close(fd As Integer) As Integer
 Declare Function chdir(path As Pointer) As Integer
 Declare Function strlen(s As Pointer) As Long
-Declare Function pthread_create(tid As Pointer, attr As Pointer, start As FuncPtr(arg As Pointer) As Pointer, arg As Pointer) As Integer
-Declare Function pthread_join(tid As Long, retval As Pointer) As Integer
+' Monotonic clock for the silence watchdog (M2). clockid 1 = CLOCK_MONOTONIC
+' on Linux/macOS; timespec = two i64 fields.
+Declare Function clock_gettime(clockId As Integer, ts As Pointer) As Integer
 
-' --- open() flags for the log file (Linux/macOS agree) ---
+' --- open() flags for the log file (LINUX values; macOS differs on
+' O_CREAT/O_TRUNC/O_APPEND — a port task, not today's target). ---
 Private Static ENG_O_WRONLY As Integer = 1
 Private Static ENG_O_CREAT As Integer = 64
 Private Static ENG_O_TRUNC As Integer = 512
+Private Static ENG_O_APPEND As Integer = 1024
 Private Static ENG_LOG_MODE As Integer = 420 ' 0644
 
 ' --- engine line-buffer cap (a line this long is a protocol violation) ---
@@ -106,6 +111,37 @@ Private Static g_reqCb As FuncPtr(kind As Integer, data As Pointer, dataLen As L
 Private Static g_infoKey(64) As Pointer
 Private Static g_infoVal(64) As Pointer
 Private Static g_infoN As Integer = 0
+
+' --- M2: lifecycle lock + crash detection / restart policy ---
+' g_lifeLock serializes the WHOLE of EngStart / EngQuit / the watchdog's
+' crash handling, so a restart can never interleave with a user-initiated
+' quit (the watchdog's join happens outside it — see EngQuit).
+Private Static g_lifeLock As SpinLock
+Private Static g_shuttingDown As Integer = 0
+Private Static g_restartOnCrash As Integer = 0   ' 1 = respawn on unexpected death
+Private Static g_maxRestarts As Integer = 3      ' 0 = unlimited
+Private Static g_restartCount As Integer = 0     ' respawns performed
+Private Static g_deathCount As Integer = 0       ' unexpected deaths (incl. failed boots)
+Private Static g_tidWatch As Long = 0
+Private Static g_watchStop As Integer = 0
+' Launch parameters kept for restarts. The argv STRINGS are owned by the
+' caller and must outlive the engine (the serve layer holds config strings
+' for the whole process); only the pointer array is deep-copied here.
+Private Static g_binPath As Pointer = 0
+Private Static g_cwdPath As Pointer = 0
+Private Static g_argvSaved As Pointer = 0
+Private Static g_logPathSaved As Pointer = 0
+Private Static g_readyTimeoutSaved As Long = 900000
+' Last reaped engine's outcome (for logging / health).
+Private Static g_lastExitCode As Integer = -1
+Private Static g_lastTermSig As Integer = 0
+' --- M2: silence watchdog (Python parity: ENGINE_SILENCE_S = 300 s) ---
+' While a request is active, no engine line may take longer than this;
+' a hung engine is SIGKILLed so the crash path (and any restart policy)
+' takes over. 0 = off.
+Private Static g_silenceMs As Long = 300000
+Private Static g_lastActMs As Long = 0   ' monotonic ms of the last engine byte
+Private Static g_silent As Integer = 0   ' the watchdog killed a hung engine
 
 ' =============================================================================
 ' Small helpers
@@ -205,6 +241,17 @@ Private Function EngCaseEq4(p As Pointer, lit As Pointer) As Boolean
     i = i + 1
   End While
   Return True
+End Function
+
+' Monotonic milliseconds (clock_gettime CLOCK_MONOTONIC, clockid 1 on
+' Linux/macOS; timespec = two i64 fields). Wrap-immune for any sane
+' runtime (~292 million years at 1 ms ticks on i64).
+Private Function EngNowMs() As Long
+  Dim ts(16) As Byte
+  clock_gettime(1, AddressOf(ts(0)))
+  Dim sec As Long = PtrRead(AddressOf(ts(0)), Long)
+  Dim nsec As Long = PtrRead(AddressOf(ts(8)), Long)
+  Return sec * Long(1000) + nsec / Long(1000000)
 End Function
 
 ' =============================================================================
@@ -365,7 +412,22 @@ Private Sub EngHandleLine(line As Pointer, len As Long)
     kind = ENG_EV_ERR
   End If
   If kind = 0 Then
-    Return  ' unknown line: ignore (stderr carries the detail)
+    ' Unknown stdout line: mirror it to the engine log (Python parity:
+    ' log_unparsed) — console figures, "auto flags:" notes, anything else.
+    If g_logFd >= 0 Then
+      Dim off As Long = 0
+      While off < len Do
+        Dim w As Long = write(g_logFd, PtrAdd(line, off), len - off)
+        If w <= 0 Then
+          Break
+        End If
+        off = off + w
+      End While
+      Dim nlb(8) As Byte
+      nlb(0) = 10
+      write(g_logFd, AddressOf(nlb(0)), 1)
+    End If
+    Return
   End If
   SpinLockAcquire(ByRef g_lock)
   Dim active As Integer = g_reqActive
@@ -419,10 +481,52 @@ Private Function EngReaderThread(arg As Pointer) As Pointer
     If Not EngLineEnsure(g_lineUsed + 1) Then
       Break
     End If
+    ' Wait for readability in 250 ms ticks: the loop re-checks g_alive (so
+    ' teardown is never held hostage by a blocked read) and the silence
+    ' deadline can fire between engine lines (M2).
+    Dim pf(8) As Byte
+    PtrWrite(AddressOf(pf(0)), Integer, g_fromEngR)
+    pf(4) = 25  ' POLLIN|POLLERR|POLLHUP (short LE: 1|8|16)
+    pf(5) = 0
+    Dim pr As Integer = poll(AddressOf(pf(0)), 1, 250)
+    If pr < 0 Then
+      Break
+    End If
+    Dim doRead As Integer = 0
+    If pr > 0 Then
+      doRead = 1
+    Else
+      If pr = 0 Then
+        If g_silenceMs > 0 Then
+          SpinLockAcquire(ByRef g_lock)
+          Dim reqNow As Integer = g_reqActive
+          SpinLockRelease(ByRef g_lock)
+          If reqNow = 1 Then
+            If EngNowMs() - g_lastActMs > g_silenceMs Then
+              ' Hung engine: mark it, SIGKILL it; the pipe EOF then ends this
+              ' loop through the normal crash path (and any restart policy).
+              SpinLockAcquire(ByRef g_lock)
+              g_silent = 1
+              SpinLockRelease(ByRef g_lock)
+              If g_pid > 0 Then
+                kill(g_pid, PROC_SIGKILL)
+              End If
+              doRead = 1  ' the read below now returns EOF
+            End If
+          End If
+        End If
+      End If
+    End If
+    If doRead = 0 Then
+      Continue
+    End If
     Dim n As Long = read(g_fromEngR, PtrAdd(g_lineBuf, g_lineUsed), g_lineCap - g_lineUsed)
     If n <= 0 Then
       Break
     End If
+    SpinLockAcquire(ByRef g_lock)
+    g_lastActMs = EngNowMs()
+    SpinLockRelease(ByRef g_lock)
     g_lineUsed = g_lineUsed + n
     ' Dispatch every complete line in the buffer.
     Dim start As Long = 0
@@ -523,6 +627,20 @@ Private Sub EngReap()
     kill(g_pid, PROC_SIGKILL)
     wr = waitpid(g_pid, AddressOf(status), 0)
   End If
+  ' Record the outcome (health / logging); valid whenever wr = g_pid.
+  If wr = g_pid Then
+    SpinLockAcquire(ByRef g_lock)
+    If ProcExited(status) Then
+      g_lastExitCode = ProcExitCode(status)
+      g_lastTermSig = 0
+    Else
+      If ProcSignaled(status) Then
+        g_lastExitCode = -1
+        g_lastTermSig = ProcTermSig(status)
+      End If
+    End If
+    SpinLockRelease(ByRef g_lock)
+  End If
 End Sub
 
 ' Join threads, close fds, free buffers, reset state (EngQuit + failure paths).
@@ -535,11 +653,11 @@ Private Sub EngTeardown()
   g_eof = 0
   SpinLockRelease(ByRef g_lock)
   If g_tidRead <> 0 Then
-    pthread_join(g_tidRead, 0)
+    ThreadJoin(g_tidRead, 0)
     g_tidRead = 0
   End If
   If g_tidErr <> 0 Then
-    pthread_join(g_tidErr, 0)
+    ThreadJoin(g_tidErr, 0)
     g_tidErr = 0
   End If
   If g_toEngW >= 0 Then
@@ -573,75 +691,78 @@ End Sub
 ' Public API
 ' =============================================================================
 
-' Start the engine: pipes + fork + execvp + reader/pump threads, then wait
-' for READY up to readyTimeoutMs (<= 0 -> 900 s, Basalt's own ENGINE_READY_S).
-'   bin:  engine binary path (e.g. Forks/basalt/bin/basalt)
-'   cwd:  directory to chdir into before exec (null = inherit)
-'   argv: NULL-terminated char*[] for the new process (argv[0] = bin)
-'   logPath: engine stderr pumped into this file (truncated; best-effort)
-' Returns ENG_OK / ENG_FORK_FAIL / ENG_DIED_EARLY / ENG_READY_TIMEOUT.
-Public Function EngStart(bin As Pointer, cwd As Pointer, argv As Pointer, logPath As Pointer, readyTimeoutMs As Long) As Integer
-  If g_alive = 1 Then
-    Return ENG_GEN_BUSY
-  End If
-  If IsNull(bin) Or IsNull(argv) Then
-    Return ENG_FORK_FAIL
-  End If
-  If readyTimeoutMs <= 0 Then
-    readyTimeoutMs = 900000
-  End If
-  SpinLockAcquire(ByRef g_lock)
-  g_ready = 0
-  g_readyCtx = 0
-  g_canStop = 0
-  g_eof = 0
-  g_reqActive = 0
-  g_reqDone = 0
-  g_reqCb = 0
-  g_pid = -1
-  g_alive = 1
-  g_infoN = 0
-  SpinLockRelease(ByRef g_lock)
+' argv[i] (NULL-terminated char*[] passed as a Pointer to element 0).
+Private Function EngArgvAt(argv As Pointer, i As Integer) As Pointer
+  Return PtrRead(PtrAdd(argv, Long(i) * Long(SizeOf(Pointer))), Pointer)
+End Function
 
-  ' Three pipes: parent->engine stdin, engine stdout->parent, engine stderr->parent.
-  Dim toEng(8) As Byte
-  Dim fromEng(8) As Byte
-  Dim errPipe(8) As Byte
-  If pipe(AddressOf(toEng(0))) <> 0 Then
-    Return ENG_FORK_FAIL
+' Keep the launch parameters for restarts. Deep-copies the argv POINTER
+' array; the strings themselves stay owned by the caller.
+Private Sub EngSaveLaunchParams(bin As Pointer, cwd As Pointer, argv As Pointer, logPath As Pointer, timeoutMs As Long)
+  If Not IsNull(g_argvSaved) Then
+    Free(g_argvSaved)
+    g_argvSaved = 0
   End If
-  Dim toEngR As Integer = PtrRead(AddressOf(toEng(0)), Integer)
-  Dim toEngW As Integer = PtrRead(AddressOf(toEng(4)), Integer)
-  Dim fromEngR As Integer = PtrRead(AddressOf(fromEng(0)), Integer)
-  Dim fromEngW As Integer = PtrRead(AddressOf(fromEng(4)), Integer)
-  Dim errR As Integer = PtrRead(AddressOf(errPipe(0)), Integer)
-  Dim errW As Integer = PtrRead(AddressOf(errPipe(4)), Integer)
-  If pipe(AddressOf(fromEng(0))) <> 0 Then
-    close(toEngR)
-    close(toEngW)
-    Return ENG_FORK_FAIL
+  Dim n As Integer = 0
+  While Not IsNull(EngArgvAt(argv, n)) Do
+    n = n + 1
+  End While
+  Dim arr As Pointer = Malloc(Long(n + 1) * Long(SizeOf(Pointer)))
+  If IsNull(arr) Then
+    Return
   End If
-  fromEngR = PtrRead(AddressOf(fromEng(0)), Integer)
-  fromEngW = PtrRead(AddressOf(fromEng(4)), Integer)
-  If pipe(AddressOf(errPipe(0))) <> 0 Then
-    close(toEngR)
-    close(toEngW)
-    close(fromEngR)
-    close(fromEngW)
-    Return ENG_FORK_FAIL
-  End If
-  errR = PtrRead(AddressOf(errPipe(0)), Integer)
-  errW = PtrRead(AddressOf(errPipe(4)), Integer)
+  Dim i As Integer = 0
+  While i <= n Do
+    PtrWrite(PtrAdd(arr, Long(i) * Long(SizeOf(Pointer))), Pointer, EngArgvAt(argv, i))
+    i = i + 1
+  End While
+  g_binPath = bin
+  g_cwdPath = cwd
+  g_argvSaved = arr
+  g_logPathSaved = logPath
+  g_readyTimeoutSaved = timeoutMs
+End Sub
 
-  ' Log file (stderr destination); best-effort.
+' (Re)open the stderr log. truncate <> 0: first start (fresh log);
+' otherwise: restart (append, so the crashed run's log survives).
+Private Sub EngOpenLog(truncate As Integer)
   g_logFd = -1
-  If Not IsNull(logPath) Then
-    g_logFd = open(logPath, ENG_O_WRONLY Or ENG_O_CREAT Or ENG_O_TRUNC, ENG_LOG_MODE)
-    If g_logFd < 0 Then
-      g_logFd = -1
-    End If
+  If IsNull(g_logPathSaved) Then
+    Return
   End If
+  Dim flags As Integer = ENG_O_WRONLY Or ENG_O_CREAT
+  If truncate <> 0 Then
+    flags = flags Or ENG_O_TRUNC
+  Else
+    flags = flags Or ENG_O_APPEND
+  End If
+  g_logFd = open(g_logPathSaved, flags, ENG_LOG_MODE)
+  If g_logFd < 0 Then
+    g_logFd = -1
+  End If
+End Sub
 
+' Close the parent-side pipe ends (failure paths).
+Private Sub EngCloseParentFds()
+  If g_toEngW >= 0 Then
+    close(g_toEngW)
+    g_toEngW = -1
+  End If
+  If g_fromEngR >= 0 Then
+    close(g_fromEngR)
+    g_fromEngR = -1
+  End If
+  If g_errR >= 0 Then
+    close(g_errR)
+    g_errR = -1
+  End If
+End Sub
+
+' Pipe/fork/exec/threads core shared by EngLaunch (start: blocking READY
+' wait) and EngSpawnOnly (restart: non-blocking). Expects state already
+' reset and g_logFd opened by the caller. Returns the pid, or -1 on
+' failure (fds closed; caller tears down).
+Private Function EngForkAndWire(toEngR As Integer, toEngW As Integer, fromEngR As Integer, fromEngW As Integer, errR As Integer, errW As Integer) As Integer
   Dim pid As Integer = fork()
   If pid < 0 Then
     close(toEngR)
@@ -650,7 +771,7 @@ Public Function EngStart(bin As Pointer, cwd As Pointer, argv As Pointer, logPat
     close(fromEngW)
     close(errR)
     close(errW)
-    Return ENG_FORK_FAIL
+    Return -1
   End If
   If pid = 0 Then
     ' --- child: wire stdio, then exec ---
@@ -663,10 +784,10 @@ Public Function EngStart(bin As Pointer, cwd As Pointer, argv As Pointer, logPat
     close(fromEngW)
     close(errR)
     close(errW)
-    If Not IsNull(cwd) Then
-      chdir(cwd)
+    If Not IsNull(g_cwdPath) Then
+      chdir(g_cwdPath)
     End If
-    execvp(bin, argv)
+    execvp(g_binPath, g_argvSaved)
     write(2, "verbose-basalt: engine exec failed\n", 35)
     _exit(PROC_EXEC_FAIL_CODE)
   End If
@@ -675,27 +796,81 @@ Public Function EngStart(bin As Pointer, cwd As Pointer, argv As Pointer, logPat
   close(toEngR)
   close(fromEngW)
   close(errW)
+  SpinLockAcquire(ByRef g_lock)
   g_pid = pid
   g_toEngW = toEngW
   g_fromEngR = fromEngR
   g_errR = errR
+  g_lastActMs = EngNowMs()
+  SpinLockRelease(ByRef g_lock)
 
   g_tidRead = 0
   g_tidErr = 0
-  If pthread_create(AddressOf(g_tidRead), 0, AddressOf(EngReaderThread), 0) <> 0 Then
+  If Not ThreadSpawn(AddressOf(EngReaderThread), 0, ByRef g_tidRead) Then
     EngReap()
+    EngCloseParentFds()
+    Return -1
+  End If
+  If Not ThreadSpawn(AddressOf(EngErrPumpThread), 0, ByRef g_tidErr) Then
+    EngReap()
+    EngCloseParentFds()
+    Return -1
+  End If
+  Return pid
+End Function
+
+' Open the three pipes; on any failure close what exists and return -1.
+' Fds come back through the ByRef out-params.
+Private Function EngOpenPipes(ByRef toEngR As Integer, ByRef toEngW As Integer, ByRef fromEngR As Integer, ByRef fromEngW As Integer, ByRef errR As Integer, ByRef errW As Integer) As Integer
+  Dim toEng(8) As Byte
+  Dim fromEng(8) As Byte
+  Dim errPipe(8) As Byte
+  If pipe(AddressOf(toEng(0))) <> 0 Then
+    Return -1
+  End If
+  toEngR = PtrRead(AddressOf(toEng(0)), Integer)
+  toEngW = PtrRead(AddressOf(toEng(4)), Integer)
+  If pipe(AddressOf(fromEng(0))) <> 0 Then
+    close(toEngR)
+    close(toEngW)
+    Return -1
+  End If
+  fromEngR = PtrRead(AddressOf(fromEng(0)), Integer)
+  fromEngW = PtrRead(AddressOf(fromEng(4)), Integer)
+  If pipe(AddressOf(errPipe(0))) <> 0 Then
+    close(toEngR)
+    close(toEngW)
+    close(fromEngR)
+    close(fromEngW)
+    Return -1
+  End If
+  errR = PtrRead(AddressOf(errPipe(0)), Integer)
+  errW = PtrRead(AddressOf(errPipe(4)), Integer)
+  Return 0
+End Function
+
+' Start-phase launch: spawn + BLOCKING READY wait (up to the saved
+' timeout). Failure paths reap + tear down to an idle slot.
+Private Function EngLaunch() As Integer
+  Dim toEngR As Integer = -1
+  Dim toEngW As Integer = -1
+  Dim fromEngR As Integer = -1
+  Dim fromEngW As Integer = -1
+  Dim errR As Integer = -1
+  Dim errW As Integer = -1
+  If EngOpenPipes(ByRef toEngR, ByRef toEngW, ByRef fromEngR, ByRef fromEngW, ByRef errR, ByRef errW) <> 0 Then
     EngTeardown()
     Return ENG_FORK_FAIL
   End If
-  If pthread_create(AddressOf(g_tidErr), 0, AddressOf(EngErrPumpThread), 0) <> 0 Then
-    EngReap()
+  EngOpenLog(1)  ' first start: fresh log
+  If EngForkAndWire(toEngR, toEngW, fromEngR, fromEngW, errR, errW) < 0 Then
     EngTeardown()
     Return ENG_FORK_FAIL
   End If
 
   ' Wait for READY (the reader sets g_ready).
   Dim waitedMs As Long = 0
-  While waitedMs < readyTimeoutMs Do
+  While waitedMs < g_readyTimeoutSaved Do
     SpinLockAcquire(ByRef g_lock)
     Dim rd As Integer = g_ready
     Dim eofNow As Integer = g_eof
@@ -724,6 +899,166 @@ Public Function EngStart(bin As Pointer, cwd As Pointer, argv As Pointer, logPat
   Return ENG_READY_TIMEOUT
 End Function
 
+' Restart-phase launch: spawn WITHOUT the blocking READY wait (the
+' watchdog must stay responsive). g_ready stays 0 until the new engine's
+' READY line arrives, so EngGenerate answers ENG_GEN_NOT_READY meanwhile.
+Private Function EngSpawnOnly() As Integer
+  Dim toEngR As Integer = -1
+  Dim toEngW As Integer = -1
+  Dim fromEngR As Integer = -1
+  Dim fromEngW As Integer = -1
+  Dim errR As Integer = -1
+  Dim errW As Integer = -1
+  If EngOpenPipes(ByRef toEngR, ByRef toEngW, ByRef fromEngR, ByRef fromEngW, ByRef errR, ByRef errW) <> 0 Then
+    EngTeardown()
+    Return ENG_FORK_FAIL
+  End If
+  EngOpenLog(0)  ' restart: append to the log
+  ' State FIRST: g_alive gates the reader/pump loop conditions, so the
+  ' threads must never start into a slot that looks dead (they would exit
+  ' instantly and mark EOF — the restarted engine's stdout would go unread).
+  SpinLockAcquire(ByRef g_lock)
+  g_alive = 1
+  g_ready = 0
+  g_eof = 0
+  g_silent = 0
+  SpinLockRelease(ByRef g_lock)
+  If EngForkAndWire(toEngR, toEngW, fromEngR, fromEngW, errR, errW) < 0 Then
+    EngTeardown()
+    Return ENG_FORK_FAIL
+  End If
+  Return ENG_OK
+End Function
+
+' Watchdog: watches for an unexpected engine death (stdout EOF while the
+' slot is alive and no shutdown is in progress). On a crash: reap, count,
+' and — per the restart policy — respawn (non-blocking) or drop to an
+' idle slot. Serialized against EngStart/EngQuit by g_lifeLock.
+Private Function EngWatchThread(arg As Pointer) As Pointer
+  While g_watchStop = 0 Do
+    usleep(100000)
+    SpinLockAcquire(ByRef g_lock)
+    Dim eofNow As Integer = g_eof
+    Dim aliveNow As Integer = g_alive
+    SpinLockRelease(ByRef g_lock)
+    If (eofNow = 1) And (aliveNow = 1) Then
+      SpinLockAcquire(ByRef g_lifeLock)
+      ' Re-check under the lifecycle lock (state may have moved).
+      SpinLockAcquire(ByRef g_lock)
+      eofNow = g_eof
+      aliveNow = g_alive
+      Dim shutNow As Integer = g_shuttingDown
+      SpinLockRelease(ByRef g_lock)
+      If (eofNow = 1) And (aliveNow = 1) And (shutNow = 0) Then
+        EngReap()
+        SpinLockAcquire(ByRef g_lock)
+        g_deathCount = g_deathCount + 1
+        Dim wantRestart As Integer = g_restartOnCrash
+        Dim overLimit As Boolean = (g_maxRestarts > 0) And (g_restartCount >= g_maxRestarts)
+        SpinLockRelease(ByRef g_lock)
+        If (wantRestart = 1) And (Not overLimit) Then
+          EngTeardown()  ' join reader/err, close fds, reset state
+          If EngSpawnOnly() = ENG_OK Then
+            SpinLockAcquire(ByRef g_lock)
+            g_restartCount = g_restartCount + 1
+            SpinLockRelease(ByRef g_lock)
+          End If
+        Else
+          EngTeardown()  ' give up: slot idle, serve layer decides
+        End If
+      End If
+      SpinLockRelease(ByRef g_lifeLock)
+    End If
+  End While
+  Return 0
+End Function
+
+' Restart policy (call before EngStart, or any time): onCrash 1 =
+' respawn on unexpected death; maxRestarts caps respawns (0 = unlimited;
+' a crash-looping engine therefore stops after maxRestarts failed boots).
+Public Sub EngSetRestartPolicy(onCrash As Integer, maxRestarts As Integer)
+  SpinLockAcquire(ByRef g_lock)
+  g_restartOnCrash = onCrash
+  g_maxRestarts = maxRestarts
+  SpinLockRelease(ByRef g_lock)
+End Sub
+
+' Silence watchdog timeout (call before EngStart, or any time): while a
+' request is active, an engine that sends no line within this long is
+' SIGKILLed (Python parity: ENGINE_SILENCE_S = 300 s). 0 = off. The
+' deadline does NOT apply between requests (idle is normal there).
+Public Sub EngSetSilenceTimeoutMs(ms As Long)
+  SpinLockAcquire(ByRef g_lock)
+  g_silenceMs = ms
+  SpinLockRelease(ByRef g_lock)
+End Sub
+
+' Start the engine: pipes + fork + execvp + reader/pump threads, then wait
+' for READY up to readyTimeoutMs (<= 0 -> 900 s, Basalt's ENGINE_READY_S).
+'   bin:  engine binary path (e.g. Forks/basalt/bin/basalt)
+'   cwd:  directory to chdir into before exec (null = inherit)
+'   argv: NULL-terminated char*[] for the new process (argv[0] = bin);
+'         the STRINGS must outlive the engine (only the pointer array is
+'         deep-copied for restarts)
+'   logPath: engine stderr pumped into this file (truncated on start,
+'         appended on restart; best-effort)
+' Returns ENG_OK / ENG_FORK_FAIL / ENG_DIED_EARLY / ENG_READY_TIMEOUT.
+Public Function EngStart(bin As Pointer, cwd As Pointer, argv As Pointer, logPath As Pointer, readyTimeoutMs As Long) As Integer
+  If IsNull(bin) Or IsNull(argv) Then
+    Return ENG_FORK_FAIL
+  End If
+  If readyTimeoutMs <= 0 Then
+    readyTimeoutMs = 900000
+  End If
+  SpinLockAcquire(ByRef g_lifeLock)
+  SpinLockAcquire(ByRef g_lock)
+  If g_alive = 1 Then
+    SpinLockRelease(ByRef g_lock)
+    SpinLockRelease(ByRef g_lifeLock)
+    Return ENG_GEN_BUSY
+  End If
+  SpinLockRelease(ByRef g_lock)
+  EngSaveLaunchParams(bin, cwd, argv, logPath, readyTimeoutMs)
+  If IsNull(g_argvSaved) Then
+    SpinLockRelease(ByRef g_lifeLock)
+    Return ENG_FORK_FAIL
+  End If
+  SpinLockAcquire(ByRef g_lock)
+  g_ready = 0
+  g_readyCtx = 0
+  g_canStop = 0
+  g_eof = 0
+  g_reqActive = 0
+  g_reqDone = 0
+  g_reqCb = 0
+  g_pid = -1
+  g_alive = 1
+  g_infoN = 0
+  g_shuttingDown = 0
+  g_restartCount = 0
+  g_deathCount = 0
+  g_watchStop = 0
+  g_silent = 0
+  SpinLockRelease(ByRef g_lock)
+
+  Dim rc As Integer = EngLaunch()
+  If rc = ENG_OK Then
+    ' Watchdog last: crash detection + optional restart. Its failure is
+    ' not fatal — the engine simply runs without crash supervision.
+    ' A still-running watchdog from a previous session (cap-reached
+    ' teardown left the slot idle) is REUSED, never joined here: it is
+    ' parked on its sleep tick, and joining it while g_watchStop was just
+    ' reset to 0 would hang. EngQuit owns the stop+join.
+    If g_tidWatch = 0 Then
+      If Not ThreadSpawn(AddressOf(EngWatchThread), 0, ByRef g_tidWatch) Then
+        g_tidWatch = 0
+      End If
+    End If
+  End If
+  SpinLockRelease(ByRef g_lifeLock)
+  Return rc
+End Function
+
 ' Write a control word + LF to the engine stdin (STOP / QUIT).
 Private Sub EngSendCtrl(word As Pointer)
   If g_toEngW < 0 Then
@@ -749,16 +1084,39 @@ Private Sub EngSendCtrl(word As Pointer)
 End Sub
 
 ' Shut the engine down: QUIT, reap (TERM/KILL escalation), join, close.
-' Idempotent. Returns the engine's exit code, or -1 when it was not running
-' or had to be signalled.
+' Idempotent. Serialized against EngStart/the watchdog by g_lifeLock; the
+' watchdog is joined OUTSIDE that lock (it may be mid-crash-handling and
+' would deadlock waiting for the lock the joiner holds).
+' Returns 0 on success, -1 when the slot was idle.
 Public Function EngQuit() As Integer
-  If g_alive = 0 Then
-    Return -1
+  SpinLockAcquire(ByRef g_lifeLock)
+  SpinLockAcquire(ByRef g_lock)
+  Dim aliveNow As Integer = g_alive
+  SpinLockRelease(ByRef g_lock)
+  If aliveNow <> 0 Then
+    SpinLockAcquire(ByRef g_lock)
+    g_shuttingDown = 1
+    SpinLockRelease(ByRef g_lock)
+    EngSendCtrl("QUIT")
+    EngReap()
+    EngTeardown()
   End If
-  EngSendCtrl("QUIT")
-  EngReap()
-  EngTeardown()
-  Return 0
+  SpinLockRelease(ByRef g_lifeLock)
+  ' Unconditional watchdog stop+join (AFTER releasing lifeLock — the
+  ' watchdog may be blocked on it): a cap-reached teardown can leave the
+  ' watchdog running with the slot idle, and an early-return path must not
+  ' leak it either.
+  If g_tidWatch <> 0 Then
+    SpinLockAcquire(ByRef g_lock)
+    g_watchStop = 1
+    SpinLockRelease(ByRef g_lock)
+    ThreadJoin(g_tidWatch, 0)
+    g_tidWatch = 0
+  End If
+  If aliveNow <> 0 Then
+    Return 0
+  End If
+  Return -1
 End Function
 
 ' End the active request early (the engine honours STOP mid-request).
@@ -878,6 +1236,45 @@ Public Function EngCanStop() As Boolean
   Dim c As Integer = g_canStop
   SpinLockRelease(ByRef g_lock)
   Return c = 1
+End Function
+
+' True when the silence watchdog killed a hung engine (the death note
+' for /health + logs; reset by the next EngStart/restart).
+Public Function EngSilenced() As Boolean
+  SpinLockAcquire(ByRef g_lock)
+  Dim s As Integer = g_silent
+  SpinLockRelease(ByRef g_lock)
+  Return s = 1
+End Function
+
+' Unexpected deaths + respawns so far (health / observability).
+Public Function EngDeathCount() As Integer
+  SpinLockAcquire(ByRef g_lock)
+  Dim c As Integer = g_deathCount
+  SpinLockRelease(ByRef g_lock)
+  Return c
+End Function
+
+Public Function EngRestartCount() As Integer
+  SpinLockAcquire(ByRef g_lock)
+  Dim c As Integer = g_restartCount
+  SpinLockRelease(ByRef g_lock)
+  Return c
+End Function
+
+' Last reaped engine's exit code (-1 when a signal killed it).
+Public Function EngLastExitCode() As Integer
+  SpinLockAcquire(ByRef g_lock)
+  Dim c As Integer = g_lastExitCode
+  SpinLockRelease(ByRef g_lock)
+  Return c
+End Function
+
+Public Function EngLastTermSig() As Integer
+  SpinLockAcquire(ByRef g_lock)
+  Dim c As Integer = g_lastTermSig
+  SpinLockRelease(ByRef g_lock)
+  Return c
 End Function
 
 ' Latest INFO value for key, NUL-terminated, or null.

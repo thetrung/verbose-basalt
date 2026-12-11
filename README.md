@@ -37,9 +37,30 @@ qwen4-first scope (see `Documents/BASALT_VERBOSE_REWRITE.md`):
 - Tests: `tests/test_engine.vb` (7) driven against `tests/mock/mock_engine`
   — a scripted protocol stand-in, no GPU needed. 2/2 suites green.
 
+**P0.2-M2 landed** — crash detection, restart policy, silence watchdog:
+
+- Watchdog thread: unexpected engine death (stdout EOF while the slot is
+  alive) is reaped, counted, and — per policy — respawned non-blocking
+  (restart cap stops crash-looping engines) or dropped to an idle slot
+  (lazy parity: the serve layer restarts on the next request, like the
+  Python server).
+- Silence watchdog (Python parity, ENGINE_SILENCE_S): while a request is
+  active, an engine that sends no line within the timeout (default 300 s)
+  is SIGKILLed; the request ends with ENG_GEN_EOF.
+- Lifecycle hardened: g_lifeLock serializes EngStart/EngQuit/crash
+  handling; EngQuit owns the watchdog stop+join on every path; EngStart
+  reuses a live watchdog instead of joining it.
+- Threads come from verbose-lang std/threads.vb (no per-repo pthread FFI).
+- Unknown engine stdout lines are mirrored to the engine log (Python
+  log_unparsed parity).
+- Tests: +4 (crash → restart → serve; restart cap; policy-off lazy
+  parity; silence watchdog). 11 engine tests, 2/2 suites, three
+  consecutive green runs. Mock crash/hang modes are prompt-triggered
+  (CRASHME/HANGME) — deterministic across restarts.
+
 Still Python-today: the running service is Basalt's Python server under
-`systemd --user basalt-server.service`. Next: P0.2-M2 (crash/restart
-policy, flag-list interface), P0.3 config, P0.4 tokenizer, P0.5 API.
+`systemd --user basalt-server.service`. Next: P0.3 config, P0.4
+tokenizer/chat encoder, P0.5 API.
 
 ## Build / test
 
