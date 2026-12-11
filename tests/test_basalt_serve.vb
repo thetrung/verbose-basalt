@@ -4,6 +4,6 @@
 Include "engine.vb"
 Include "../../verbose-lang/tests/harness.vb"
 
-Test "skeleton: BASALT_SERVE_VERSION placeholder is 0 until P0 lands"
-  Assert BASALT_SERVE_VERSION = Long(0), "skeleton placeholder must be 0"
+Test "skeleton: BASALT_SERVE_VERSION tracks the landed phase"
+  Assert BASALT_SERVE_VERSION = Long(1), "P0.2 M1 (engine supervisor) landed"
 End Test

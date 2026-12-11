@@ -1,3 +1,4 @@
 verbose-basalt
+tests/mock/mock_engine
 *.ll
 *.o

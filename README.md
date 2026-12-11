@@ -23,9 +23,23 @@ qwen4-first scope (see `Documents/BASALT_VERBOSE_REWRITE.md`):
 
 ## Status
 
-Scaffold only — module plan and protocol notes live in `src/`. The running
-service today is still Basalt's Python server under
-`systemd --user basalt-server.service`.
+**P0.2-M1 landed** — engine supervisor core in pure VerBose:
+
+- `src/engine.vb`: `EngStart` (pipes + fork/execvp + reader/stderr-pump
+  threads + READY wait), `EngGenerate` (solo-text GENT request with a
+  per-line callback), `EngStopRequest` (STOP), `EngQuit` (QUIT + TERM/KILL
+  escalation), INFO fact table, READY/ctx/canStop accessors.
+- Read-deadline-style robustness inherited from the design: READY timeout
+  (configurable, Basalt default 900 s), exec-failure marker on the log,
+  serialized stdin writes.
+- Process primitives from `verbose-lang std/process.vb` (fork/execvp/
+  waitpid/kill/pipe/dup2).
+- Tests: `tests/test_engine.vb` (7) driven against `tests/mock/mock_engine`
+  — a scripted protocol stand-in, no GPU needed. 2/2 suites green.
+
+Still Python-today: the running service is Basalt's Python server under
+`systemd --user basalt-server.service`. Next: P0.2-M2 (crash/restart
+policy, flag-list interface), P0.3 config, P0.4 tokenizer, P0.5 API.
 
 ## Build / test
 
