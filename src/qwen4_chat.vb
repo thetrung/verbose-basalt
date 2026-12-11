@@ -1,4 +1,5 @@
-' verbose-basalt src/qwen4_chat.vb — P0.4 M3a: the Qwen4 chat encoder.
+' verbose-basalt src/qwen4_chat.vb — P0.4 M3: the Qwen4 chat encoder (M3a)
+' and the reply parser (M3b, see the section below).
 '
 ' Port of serve/models/qwen4_encoding.py (vendored from Qwen's reference
 ' encoding_qwen4.py, Apache-2.0) — the segment encoder, unchanged in
@@ -1462,3 +1463,1453 @@ Public Function CQ4Cut(i As Integer) As Integer
   End If
   Return g_q4Cuts(i)
 End Function
+
+' =============================================================================
+' M3b: the reply parser (frontend.py OutputParser, Qwen4Parser dialect)
+' =============================================================================
+'
+' The reply as the Detokenizer writes it: the four control tokens are
+' their private-use marks (UTF-8 of U+F0E01/F0E02/F0E08/F0E07:
+' F3 B0 B8 81/82/88/87), text that merely spells a tag is ordinary text.
+' by_id semantics (no mention detection for the tags), Qwen4Parser's
+' trim_newlines=False: newlines after </think> and before a call are the
+' answer's text; newlines after a call are never.
+'
+' Single pass with final=True semantics over the whole reply: every
+' streaming hold (a partial tag, a name not yet arrived, an undecided
+' close) resolves once the full text is here, and the combined result of
+' feed-in-chunks + finish equals one pass over the whole reply (the
+' fixture's cut-invariance contract). Event kinds collapse into the
+' three outputs the contract compares: reasoning text, content text,
+' and tool calls in order.
+'
+' A call the model writes inside its thinking ends the thinking (the
+' text up to its </think> is reasoning, the answer after is content),
+' but only at the start of a line, outside code, with <function= behind
+' it; anywhere else the opener is reasoning text. A call that does not
+' parse is text: the tags go back as their text. An unterminated call
+' becomes content (at finish the state is "call", which is neither
+' reasoning nor content-with-think_open).
+'
+' parse_tool_call/param_end/_text_kinds/_decode_param are ported
+' faithfully (structural close, quoted-call heuristics, reopened
+' parameters); the union-schema paths of _text_kinds/_tool_properties
+' degrade to "not text" (values JSON-decoded) — documented divergence.
+' Marks inside parsed JSON values are not unmarked (the server's
+' _as_text recurses into them; no fixture case holds one).
+'
+' json.loads parity note: NaN/Infinity are not accepted (strict RFC
+' 8259); such values stay text.
+
+' --- marks (shared F3 B0 B8 prefix; last byte per token) ---
+Private Static CQ4P_MK_THINK_OPEN As Integer = 129
+Private Static CQ4P_MK_THINK_CLOSE As Integer = 130
+Private Static CQ4P_MK_CALL_OPEN As Integer = 136
+Private Static CQ4P_MK_CALL_CLOSE As Integer = 135
+
+' --- states ---
+Private Static CQ4P_ST_REASONING As Integer = 0
+Private Static CQ4P_ST_CONTENT As Integer = 1
+Private Static CQ4P_ST_CALL As Integer = 2
+
+' --- parse state ---
+Private Static g_q4pAlive As Integer = 0
+Private Static g_q4pArena As Arena
+Private Static g_q4pToolsDoc As JsonDoc
+Private Static g_q4pToolsId As Integer = -1
+Private Static g_q4pText As Pointer = 0
+Private Static g_q4pPos As Integer = 0
+Private Static g_q4pLen As Integer = 0
+Private Static g_q4pReasonBuf As Pointer = 0
+Private Static g_q4pReasonCap As Integer = 0
+Private Static g_q4pReasonLen As Integer = 0
+Private Static g_q4pContentBuf As Pointer = 0
+Private Static g_q4pContentCap As Integer = 0
+Private Static g_q4pContentLen As Integer = 0
+Private Static g_q4pState As Integer = 0
+Private Static g_q4pThinkOpen As Integer = 0
+Private Static g_q4pLead As Integer = 0
+
+' --- code tracker (CodeTracker port; dquotes skipped: the by_id path
+' never reads them) ---
+Private Static g_q4pFence(16) As Byte
+Private Static g_q4pFenceLen As Integer = 0
+Private Static g_q4pLine(4096) As Byte
+Private Static g_q4pLineLen As Integer = 0
+Private Static g_q4pTmpLine(8192) As Byte
+Private Static g_q4pParRuns As Integer = 0
+Private Static g_q4pParOpen As Integer = 0
+Private Static g_q4pPrevBlank As Integer = 0
+Private Static g_q4pIndented As Integer = 0
+Private Static g_q4pFenceInh As Integer = 0
+Private Static g_q4pBlockCont As Integer = 0
+' snap/restore slots
+Private Static g_q4pSnapFenceLen As Integer = 0
+Private Static g_q4pSnapLineLen As Integer = 0
+Private Static g_q4pSnapLine(4096) As Byte
+Private Static g_q4pSnapParRuns As Integer = 0
+Private Static g_q4pSnapParOpen As Integer = 0
+Private Static g_q4pSnapPrevBlank As Integer = 0
+Private Static g_q4pSnapIndented As Integer = 0
+Private Static g_q4pSnapFenceInh As Integer = 0
+Private Static g_q4pSnapBlockCont As Integer = 0
+
+' --- calls ---
+Private Static CQ4P_MAX_CALLS2 As Integer = 64
+Private Static CQ4P_MAX_ARGS2 As Integer = 512
+Private Static g_q4pCallName(64) As Pointer
+Private Static g_q4pCallArgStart(64) As Integer
+Private Static g_q4pCallArgCnt(64) As Integer
+Private Static g_q4pCallCount As Integer = 0
+Private Static g_q4pArgKey(512) As Pointer
+Private Static g_q4pArgKind(512) As Integer
+Private Static g_q4pArgStr(512) As Pointer
+Private Static g_q4pArgDoc(512) As JsonDoc
+Private Static g_q4pArgNode(512) As Integer
+Private Static g_q4pArgCount As Integer = 0
+
+' =============================================================================
+' low-level helpers
+' =============================================================================
+
+Private Function CQ4PFind(tag As Pointer, text As Pointer, from As Integer, to As Integer) As Integer
+  Dim tl As Integer = StrLen(tag)
+  If tl = 0 Then
+    Return from
+  End If
+  If (from + tl) > to Then
+    Return -1
+  End If
+  Dim i As Integer = from
+  While (i + tl) <= to Do
+    Dim j As Integer = 0
+    Dim ok As Integer = 1
+    While j < tl Do
+      If (Long(text(i + j)) And 255) <> (Long(tag(j)) And 255) Then
+        ok = 0
+        Break
+      End If
+      j = j + 1
+    End While
+    If ok = 1 Then
+      Return i
+    End If
+    i = i + 1
+  End While
+  Return -1
+End Function
+
+Private Function CQ4PFindMark(last As Integer, text As Pointer, from As Integer, to As Integer) As Integer
+  If (from + 4) > to Then
+    Return -1
+  End If
+  Dim i As Integer = from
+  While (i + 4) <= to Do
+    If (Long(text(i)) And 255) = 243 And (Long(text(i + 1)) And 255) = 176 And (Long(text(i + 2)) And 255) = 184 And (Long(text(i + 3)) And 255) = Long(last) Then
+      Return i
+    End If
+    i = i + 1
+  End While
+  Return -1
+End Function
+
+Private Function CQ4PCountSub(tag As Pointer, text As Pointer, from As Integer, to As Integer) As Integer
+  Dim tl As Integer = StrLen(tag)
+  Dim cnt As Integer = 0
+  If tl = 0 Then
+    Return 0
+  End If
+  Dim at As Integer = CQ4PFind(tag, text, from, to)
+  While at >= 0 Do
+    cnt = cnt + 1
+    at = CQ4PFind(tag, text, at + tl, to)
+  End While
+  Return cnt
+End Function
+
+Private Function CQ4PStartsWith(s As Pointer, tag As Pointer) As Boolean
+  Dim i As Integer = 0
+  Dim tl As Integer = StrLen(tag)
+  While i < tl Do
+    If (Long(s(i)) And 255) <> (Long(tag(i)) And 255) Then
+      Return False
+    End If
+    i = i + 1
+  End While
+  Return True
+End Function
+
+' Does s start with 3 of the same character (``` / ~~~ forms)?
+Private Function CQ4PTripleAt(s As Pointer) As Integer
+  Dim c As Integer = Long(s(0)) And 255
+  If (c <> 96) And (c <> 126) Then
+    Return 0
+  End If
+  If (Long(s(1)) And 255) <> Long(c) Then
+    Return 0
+  End If
+  If (Long(s(2)) And 255) <> Long(c) Then
+    Return 0
+  End If
+  Return c
+End Function
+
+Private Function CQ4PRunOf(s As Pointer, from As Integer, to As Integer, c As Integer) As Integer
+  Dim k As Integer = from
+  While k < to Do
+    If (Long(s(k)) And 255) <> Long(c) Then
+      Break
+    End If
+    k = k + 1
+  End While
+  Return k - from
+End Function
+
+' Is text[from:to] all ASCII whitespace (or empty)?
+Private Function CQ4PBlank(text As Pointer, from As Integer, to As Integer) As Boolean
+  Dim k As Integer = from
+  While k < to Do
+    If Not CQ4IsWs(Long(text(k)) And 255) Then
+      Return False
+    End If
+    k = k + 1
+  End While
+  Return True
+End Function
+
+Private Function CQ4PCopyN(src As Pointer, n As Integer) As Pointer
+  Dim buf As Pointer = ArenaAllocBytes(ByRef g_q4pArena, n + 1)
+  If IsNull(buf) Then
+    CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+    Return 0
+  End If
+  Dim i As Integer = 0
+  While i < n Do
+    buf(i) = src(i)
+    i = i + 1
+  End While
+  buf(n) = 0
+  Return buf
+End Function
+
+' =============================================================================
+' code tracker
+' =============================================================================
+
+Private Sub CQ4PResetTrack()
+  g_q4pFenceLen = 0
+  g_q4pFenceInh = 0
+  g_q4pLineLen = 0
+  g_q4pParRuns = 0
+  g_q4pParOpen = 0
+  g_q4pPrevBlank = 0
+  g_q4pIndented = 0
+  g_q4pBlockCont = 0
+End Sub
+
+Private Sub CQ4PResetTrackKeepFence()
+  If g_q4pFenceLen > 0 Then
+    g_q4pFenceInh = 1
+  Else
+    g_q4pFenceInh = 0
+  End If
+  g_q4pLineLen = 0
+  g_q4pParRuns = 0
+  g_q4pParOpen = 0
+  g_q4pPrevBlank = 0
+  g_q4pIndented = 0
+  g_q4pBlockCont = 0
+End Sub
+
+Private Sub CQ4PSnapTrack()
+  g_q4pSnapFenceLen = g_q4pFenceLen
+  g_q4pSnapLineLen = g_q4pLineLen
+  Dim k As Integer = 0
+  While k < g_q4pLineLen Do
+    g_q4pSnapLine(k) = g_q4pLine(k)
+    k = k + 1
+  End While
+  g_q4pSnapParRuns = g_q4pParRuns
+  g_q4pSnapParOpen = g_q4pParOpen
+  g_q4pSnapPrevBlank = g_q4pPrevBlank
+  g_q4pSnapIndented = g_q4pIndented
+  g_q4pSnapFenceInh = g_q4pFenceInh
+  g_q4pSnapBlockCont = g_q4pBlockCont
+End Sub
+
+Private Sub CQ4PRestoreTrack()
+  g_q4pFenceLen = g_q4pSnapFenceLen
+  g_q4pLineLen = g_q4pSnapLineLen
+  Dim k As Integer = 0
+  While k < g_q4pLineLen Do
+    g_q4pLine(k) = g_q4pSnapLine(k)
+    k = k + 1
+  End While
+  g_q4pParRuns = g_q4pSnapParRuns
+  g_q4pParOpen = g_q4pSnapParOpen
+  g_q4pPrevBlank = g_q4pSnapPrevBlank
+  g_q4pIndented = g_q4pSnapIndented
+  g_q4pFenceInh = g_q4pSnapFenceInh
+  g_q4pBlockCont = g_q4pSnapBlockCont
+End Sub
+
+Private Function CQ4PBacktickRuns(line As Pointer, lineLen As Integer) As Integer
+  Dim runs As Integer = 0
+  Dim inRun As Integer = 0
+  Dim k As Integer = 0
+  While k < lineLen Do
+    If (Long(line(k)) And 255) = 96 Then
+      If inRun = 0 Then
+        runs = runs + 1
+        inRun = 1
+      End If
+    Else
+      inRun = 0
+    End If
+    k = k + 1
+  End While
+  Return runs
+End Function
+
+' Does the line start with four spaces or a tab?
+Private Function CQ4PLineIndented(line As Pointer, lineLen As Integer) As Boolean
+  If lineLen < 1 Then
+    Return False
+  End If
+  If (Long(line(0)) And 255) = 9 Then
+    Return True
+  End If
+  If lineLen < 4 Then
+    Return False
+  End If
+  If (Long(line(0)) And 255) = 32 And (Long(line(1)) And 255) = 32 And (Long(line(2)) And 255) = 32 And (Long(line(3)) And 255) = 32 Then
+    Return True
+  End If
+  Return False
+End Function
+
+Private Function CQ4PInIndentedBlock() As Boolean
+  If (g_q4pPrevBlank = 0) And (g_q4pIndented = 0) Then
+    Return False
+  End If
+  Return CQ4PLineIndented(AddressOf(g_q4pLine(0)), g_q4pLineLen)
+End Function
+
+Private Function CQ4PInCode() As Boolean
+  If (g_q4pFenceLen > 0) And (g_q4pFenceInh = 0) Then
+    Return True
+  End If
+  If CQ4PInIndentedBlock() Then
+    Return True
+  End If
+  Dim lineRuns As Integer = CQ4PBacktickRuns(AddressOf(g_q4pLine(0)), g_q4pLineLen)
+  If (g_q4pParRuns Mod 2) = 1 And (g_q4pParOpen = 1) Then
+    If (lineRuns Mod 2) = 0 Then
+      Return True
+    End If
+    Return False
+  End If
+  If (lineRuns Mod 2) = 1 Then
+    Return True
+  End If
+  Return False
+End Function
+
+' One finished line (CodeTracker._track's per-line body).
+Private Sub CQ4PTrackLine(line As Pointer, lineLen As Integer)
+  ' s = line.lstrip()
+  Dim st As Integer = 0
+  While st < lineLen Do
+    If Not CQ4IsWs(Long(line(st)) And 255) Then
+      Break
+    End If
+    st = st + 1
+  End While
+  Dim sLen As Integer = lineLen - st
+  Dim wasFenced As Integer = 0
+  If g_q4pFenceLen > 0 Then
+    wasFenced = 1
+  End If
+  If g_q4pFenceLen > 0 Then
+    ' a fence closes only against a line of at least as many of the same
+    ' character, with no trailing non-whitespace text
+    Dim fc As Integer = Long(g_q4pFence(0)) And 255
+    Dim run As Integer = CQ4PRunOf(line, st, lineLen, fc)
+    Dim closes As Integer = 0
+    If run >= g_q4pFenceLen Then
+      If CQ4PBlank(line, st + run, lineLen) Then
+        closes = 1
+      End If
+    End If
+    If (closes = 1) And ((g_q4pFenceInh = 0) Or (g_q4pBlockCont = 1)) Then
+      g_q4pFenceLen = 0
+      g_q4pFenceInh = 0
+    Else
+      If sLen >= 3 Then
+        If CQ4PTripleAt(AddressOf(line(st))) <> 0 Then
+          ' the answer opens a block of its own
+          Dim sc As Integer = Long(line(st)) And 255
+          Dim opener As Integer = CQ4PRunOf(line, st, lineLen, sc)
+          If CQ4PTripleIn(line, st + opener, lineLen, sc) < 0 Then
+            If opener > 16 Then
+              opener = 16
+            End If
+            CQ4PSetFence(sc, opener)
+            g_q4pFenceInh = 0
+          End If
+        End If
+      End If
+    End If
+  Else
+    Dim tripleHit As Integer = 0
+    If sLen >= 3 Then
+      If CQ4PTripleAt(AddressOf(line(st))) <> 0 Then
+        tripleHit = 1
+        Dim sc2 As Integer = Long(line(st)) And 255
+        Dim run2 As Integer = CQ4PRunOf(line, st, lineLen, sc2)
+        If CQ4PTripleIn(line, st + run2, lineLen, sc2) < 0 Then
+          If run2 > 16 Then
+            run2 = 16
+          End If
+          CQ4PSetFence(sc2, run2)
+          g_q4pFenceInh = 0
+        End If
+      End If
+    End If
+    If tripleHit = 0 Then
+      If sLen = 0 Then
+        ' a paragraph ends here
+        g_q4pParRuns = 0
+        g_q4pParOpen = 0
+      Else
+        Dim runs As Integer = CQ4PBacktickRuns(line, lineLen)
+        g_q4pParRuns = g_q4pParRuns + runs
+        If runs > 0 Then
+          If (Long(line(lineLen - 1)) And 255) = 96 Then
+            g_q4pParOpen = 1
+          Else
+            g_q4pParOpen = 0
+          End If
+        End If
+      End If
+    End If
+  End If
+  If (g_q4pFenceInh = 1) And (sLen > 0) Then
+    If CQ4IsWs(Long(line(0)) And 255) Then
+      g_q4pBlockCont = 1
+    Else
+      g_q4pBlockCont = 0
+    End If
+  End If
+  If (wasFenced = 1) Or (g_q4pFenceLen > 0) Then
+    g_q4pPrevBlank = 0
+    g_q4pIndented = 0
+  Else
+    If sLen = 0 Then
+      g_q4pPrevBlank = 1
+    Else
+      If CQ4PLineIndented(line, lineLen) Then
+        If (g_q4pPrevBlank = 1) Or (g_q4pIndented = 1) Then
+          g_q4pIndented = 1
+        Else
+          g_q4pIndented = 0
+        End If
+        g_q4pPrevBlank = 0
+      Else
+        g_q4pPrevBlank = 0
+        g_q4pIndented = 0
+      End If
+    End If
+  End If
+End Sub
+
+Private Sub CQ4PSetFence(c As Integer, n As Integer)
+  Dim k As Integer = 0
+  While k < n Do
+    g_q4pFence(k) = Byte(c)
+    k = k + 1
+  End While
+  g_q4pFenceLen = n
+End Sub
+
+' Is there a run of 3+ of character c in line[from:to]?
+Private Function CQ4PTripleIn(line As Pointer, from As Integer, to As Integer, c As Integer) As Integer
+  Dim k As Integer = from
+  While (k + 3) <= to Do
+    If (Long(line(k)) And 255) = Long(c) And (Long(line(k + 1)) And 255) = Long(c) And (Long(line(k + 2)) And 255) = Long(c) Then
+      Return k
+    End If
+    k = k + 1
+  End While
+  Return -1
+End Function
+
+Private Sub CQ4PTrack(s As Pointer, from As Integer, to As Integer)
+  Dim segStart As Integer = from
+  Dim i As Integer = from
+  While i < to Do
+    If (Long(s(i)) And 255) = 10 Then
+      ' a finished line: g_q4pLine + s[segStart:i]
+      Dim tl2 As Integer = g_q4pLineLen + (i - segStart)
+      If tl2 > 8192 Then
+        tl2 = 8192
+      End If
+      Dim k As Integer = 0
+      While k < g_q4pLineLen Do
+        g_q4pTmpLine(k) = g_q4pLine(k)
+        k = k + 1
+      End While
+      Dim k2 As Integer = segStart
+      While k2 < i Do
+        If g_q4pLineLen + (k2 - segStart) < 8192 Then
+          g_q4pTmpLine(g_q4pLineLen + (k2 - segStart)) = s(k2)
+        End If
+        k2 = k2 + 1
+      End While
+      CQ4PTrackLine(AddressOf(g_q4pTmpLine(0)), tl2)
+      g_q4pLineLen = 0
+      segStart = i + 1
+    End If
+    i = i + 1
+  End While
+  ' the incomplete tail joins the current line
+  Dim k3 As Integer = segStart
+  While k3 < to Do
+    If g_q4pLineLen < 4096 Then
+      g_q4pLine(g_q4pLineLen) = s(k3)
+      g_q4pLineLen = g_q4pLineLen + 1
+    End If
+    k3 = k3 + 1
+  End While
+End Sub
+
+' =============================================================================
+' emission
+' =============================================================================
+
+' Emit s[from:to] as reasoning (which=0) or content (which=1), tracked.
+Private Sub CQ4PEmitRange(which As Integer, s As Pointer, from As Integer, to As Integer)
+  If to <= from Then
+    Return
+  End If
+  CQ4PTrack(s, from, to)
+  Dim n As Integer = to - from
+  If which = 0 Then
+    If (g_q4pReasonLen + n) <= g_q4pReasonCap Then
+      Dim k As Integer = 0
+      While k < n Do
+        g_q4pReasonBuf(g_q4pReasonLen + k) = s(from + k)
+        k = k + 1
+      End While
+      g_q4pReasonLen = g_q4pReasonLen + n
+    End If
+  Else
+    If (g_q4pContentLen + n) <= g_q4pContentCap Then
+      Dim k As Integer = 0
+      While k < n Do
+        g_q4pContentBuf(g_q4pContentLen + k) = s(from + k)
+        k = k + 1
+      End While
+      g_q4pContentLen = g_q4pContentLen + n
+    End If
+  End If
+End Sub
+
+' Emit raw text without tracking (the server's failed-call event is a
+' direct Event append) and without bounds drama: small pieces only.
+Private Sub CQ4PEmitRaw(which As Integer, s As Pointer, n As Integer)
+  If which = 0 Then
+    If (g_q4pReasonLen + n) <= g_q4pReasonCap Then
+      Dim k As Integer = 0
+      While k < n Do
+        g_q4pReasonBuf(g_q4pReasonLen + k) = s(k)
+        k = k + 1
+      End While
+      g_q4pReasonLen = g_q4pReasonLen + n
+    End If
+  Else
+    If (g_q4pContentLen + n) <= g_q4pContentCap Then
+      Dim k As Integer = 0
+      While k < n Do
+        g_q4pContentBuf(g_q4pContentLen + k) = s(k)
+        k = k + 1
+      End While
+      g_q4pContentLen = g_q4pContentLen + n
+    End If
+  End If
+End Sub
+
+Private Sub CQ4PEmitMarkRaw(which As Integer, last As Integer)
+  Dim m(5) As Byte
+  m(0) = 243
+  m(1) = 176
+  m(2) = 184
+  m(3) = Byte(last)
+  m(4) = 0
+  CQ4PEmitRaw(which, AddressOf(m(0)), 4)
+End Sub
+
+' Marks back as the tags they are (the server's _event_text).
+Private Function CQ4PUnmark(src As Pointer, srclen As Integer) As Pointer
+  Dim buf As Pointer = ArenaAllocBytes(ByRef g_q4pArena, (srclen * 3) + 16)
+  If IsNull(buf) Then
+    CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+    Return 0
+  End If
+  Dim pos As Integer = 0
+  Dim i As Integer = 0
+  While i < srclen Do
+    Dim isMark As Integer = 0
+    If (Long(src(i)) And 255) = 243 And ((i + 4) <= srclen) Then
+      If (Long(src(i + 1)) And 255) = 176 And (Long(src(i + 2)) And 255) = 184 Then
+        Dim last As Integer = Long(src(i + 3)) And 255
+        If last = 129 Then
+          pos = CQ4CopyTo(buf, pos, "<think>")
+          isMark = 1
+        Else
+          If last = 130 Then
+            pos = CQ4CopyTo(buf, pos, "</think>")
+            isMark = 1
+          Else
+            If last = 136 Then
+              pos = CQ4CopyTo(buf, pos, "<tool_call>")
+              isMark = 1
+            Else
+              If last = 135 Then
+                pos = CQ4CopyTo(buf, pos, "</tool_call>")
+                isMark = 1
+              End If
+            End If
+          End If
+        End If
+      End If
+    End If
+    If isMark = 1 Then
+      i = i + 4
+      Continue
+    End If
+    buf(pos) = src(i)
+    pos = pos + 1
+    i = i + 1
+  End While
+  buf(pos) = 0
+  Return buf
+End Function
+
+' =============================================================================
+' schema access (_tool_properties/_text_kinds; union paths degrade)
+' =============================================================================
+
+Private Function CQ4PToolByName(name As Pointer) As Integer
+  If g_q4pToolsId < 0 Then
+    Return -1
+  End If
+  If JsonKindOf(ByRef g_q4pToolsDoc, g_q4pToolsId) <> 6 Then
+    Return -1
+  End If
+  Dim t As Integer = JsonFirst(ByRef g_q4pToolsDoc, g_q4pToolsId)
+  While t >= 0 Do
+    If JsonKindOf(ByRef g_q4pToolsDoc, t) = 7 Then
+      Dim nNode As Integer = JsonGet(ByRef g_q4pToolsDoc, t, "name")
+      If JsonIsString(ByRef g_q4pToolsDoc, nNode) Then
+        If StrEq(JsonAsString(ByRef g_q4pToolsDoc, nNode, ""), name) Then
+          Return t
+        End If
+      End If
+    End If
+    t = JsonNext(ByRef g_q4pToolsDoc, t)
+  End While
+  Return -1
+End Function
+
+' The parameters properties object of a tool (-1: none).
+Private Function CQ4PToolProps(schemaId As Integer) As Integer
+  If schemaId < 0 Then
+    Return -1
+  End If
+  Dim paramsId As Integer = JsonGet(ByRef g_q4pToolsDoc, schemaId, "parameters")
+  If JsonKindOf(ByRef g_q4pToolsDoc, paramsId) <> 7 Then
+    Return -1
+  End If
+  Dim propsId As Integer = JsonGet(ByRef g_q4pToolsDoc, paramsId, "properties")
+  If JsonKindOf(ByRef g_q4pToolsDoc, propsId) = 7 Then
+    If JsonLen(ByRef g_q4pToolsDoc, propsId) > 0 Then
+      Return propsId
+    End If
+  End If
+  Return -1
+End Function
+
+Private Function CQ4PPropFor(propsId As Integer, pname As Pointer) As Integer
+  If propsId < 0 Then
+    Return -1
+  End If
+  Dim m As Integer = JsonFirst(ByRef g_q4pToolsDoc, propsId)
+  While m >= 0 Do
+    If StrEq(JsonKey(ByRef g_q4pToolsDoc, m), pname) Then
+      Return m
+    End If
+    m = JsonNext(ByRef g_q4pToolsDoc, m)
+  End While
+  Return -1
+End Function
+
+' _text_kinds: bit 0 = text, bit 1 = null.
+Private Function CQ4PTextKinds(schemaId As Integer) As Integer
+  If schemaId < 0 Then
+    Return 0
+  End If
+  If JsonKindOf(ByRef g_q4pToolsDoc, schemaId) <> 7 Then
+    Return 0
+  End If
+  Dim enumId As Integer = JsonGet(ByRef g_q4pToolsDoc, schemaId, "enum")
+  If JsonKindOf(ByRef g_q4pToolsDoc, enumId) = 6 Then
+    If JsonLen(ByRef g_q4pToolsDoc, enumId) > 0 Then
+      Dim allStr As Integer = 1
+      Dim e As Integer = JsonFirst(ByRef g_q4pToolsDoc, enumId)
+      While e >= 0 Do
+        If JsonKindOf(ByRef g_q4pToolsDoc, e) <> 5 Then
+          allStr = 0
+          Break
+        End If
+        e = JsonNext(ByRef g_q4pToolsDoc, e)
+      End While
+      If allStr = 1 Then
+        Return 1
+      End If
+      Return 0
+    End If
+  End If
+  Dim tId As Integer = JsonGet(ByRef g_q4pToolsDoc, schemaId, "type")
+  If JsonKindOf(ByRef g_q4pToolsDoc, tId) = 5 Then
+    Dim tv As Pointer = JsonAsString(ByRef g_q4pToolsDoc, tId, "")
+    If StrEq(tv, "string") Then
+      Return 1
+    End If
+    If StrEq(tv, "null") Then
+      Return 2
+    End If
+    Return 0
+  End If
+  If JsonKindOf(ByRef g_q4pToolsDoc, tId) = 6 Then
+    Dim hasStr As Integer = 0
+    Dim hasNull As Integer = 0
+    Dim e2 As Integer = JsonFirst(ByRef g_q4pToolsDoc, tId)
+    While e2 >= 0 Do
+      If JsonIsString(ByRef g_q4pToolsDoc, e2) Then
+        Dim ev As Pointer = JsonAsString(ByRef g_q4pToolsDoc, e2, "")
+        If StrEq(ev, "string") Then
+          hasStr = 1
+        End If
+        If StrEq(ev, "null") Then
+          hasNull = 1
+        End If
+      End If
+      e2 = JsonNext(ByRef g_q4pToolsDoc, e2)
+    End While
+    If hasStr = 1 Then
+      If hasNull = 1 Then
+        Return 3
+      End If
+      Return 1
+    End If
+    If hasNull = 1 Then
+      Return 2
+    End If
+    Return 0
+  End If
+  If (tId >= 0) And (Not JsonIsNull(ByRef g_q4pToolsDoc, tId)) Then
+    Return 0
+  End If
+  ' union paths degrade to "not text" (documented divergence)
+  Return 0
+End Function
+
+' _decode_param: append the decoded value of a raw parameter value.
+Private Sub CQ4PDecodeParam(pname As Pointer, value As Pointer, valueLen As Integer, propId As Integer)
+  If g_q4pArgCount >= CQ4P_MAX_ARGS2 Then
+    CQ4Fail(CQ4_ERR_RANGE, "too many arguments")
+    Return
+  End If
+  g_q4pArgKey(g_q4pArgCount) = pname
+  g_q4pArgKind(g_q4pArgCount) = 5
+  g_q4pArgStr(g_q4pArgCount) = 0
+  g_q4pArgNode(g_q4pArgCount) = -1
+  Dim kinds As Integer = CQ4PTextKinds(propId)
+  Dim textKind As Integer = 0
+  Dim nullKind As Integer = 0
+  If (kinds And 1) <> 0 Then
+    textKind = 1
+  End If
+  If (kinds And 2) <> 0 Then
+    nullKind = 1
+  End If
+  If textKind = 1 Then
+    If nullKind = 1 Then
+      Dim vstrip As Pointer = CQ4Strip(ByRef g_q4pArena, value)
+      If StrEq(vstrip, "null") Then
+        g_q4pArgKind(g_q4pArgCount) = 1
+        g_q4pArgCount = g_q4pArgCount + 1
+        Return
+      End If
+    End If
+    g_q4pArgStr(g_q4pArgCount) = CQ4PCopyN(value, valueLen)
+    g_q4pArgCount = g_q4pArgCount + 1
+    Return
+  End If
+  ' JSON-decode when it parses, else keep the text
+  Dim vcopy As Pointer = CQ4PCopyN(value, valueLen)
+  If IsNull(vcopy) Then
+    Return
+  End If
+  Dim vdoc As JsonDoc = JsonParse(ByRef g_q4pArena, vcopy)
+  If vdoc.ok And (vdoc.root >= 0) Then
+    g_q4pArgKind(g_q4pArgCount) = JsonKindOf(ByRef vdoc, vdoc.root)
+    g_q4pArgDoc(g_q4pArgCount) = vdoc
+    g_q4pArgNode(g_q4pArgCount) = vdoc.root
+    g_q4pArgCount = g_q4pArgCount + 1
+    Return
+  End If
+  g_q4pArgStr(g_q4pArgCount) = vcopy
+  g_q4pArgCount = g_q4pArgCount + 1
+End Sub
+
+' =============================================================================
+' param_end family (parse_tool_call's structural close finder)
+' =============================================================================
+
+' The index just past the </function> and </tool_call> that follow the
+' </parameter. at `at`, or -1.
+Private Function CQ4PFullCloseEnd(text As Pointer, at As Integer, totalLen As Integer) As Integer
+  Dim st As Integer = at + 12
+  While st < totalLen Do
+    If Not CQ4IsWs(Long(text(st)) And 255) Then
+      Break
+    End If
+    st = st + 1
+  End While
+  If CQ4PFind("</function>", text, st, totalLen) <> st Then
+    Return -1
+  End If
+  st = st + 11
+  While st < totalLen Do
+    If Not CQ4IsWs(Long(text(st)) And 255) Then
+      Break
+    End If
+    st = st + 1
+  End While
+  If CQ4PFind("</tool_call>", text, st, totalLen) = st Then
+    Return st + 11
+  End If
+  Return -1
+End Function
+
+' True when the output after a whole </parameter.</function.</tool_call>
+' reaches another whole close before any <tool_call> opens.
+Private Function CQ4PClosesAgain(text As Pointer, from As Integer, totalLen As Integer) As Integer
+  If CQ4PBlank(text, from, totalLen) Then
+    Return 0
+  End If
+  Dim opens As Integer = CQ4PFind("<tool_call>", text, from, totalLen)
+  Dim at As Integer = CQ4PFind("</parameter>", text, from, totalLen)
+  While (at >= 0) And ((opens < 0) Or (at < opens)) Do
+    If CQ4PFullCloseEnd(text, at, totalLen) >= 0 Then
+      Return 1
+    End If
+    at = CQ4PFind("</parameter>", text, at + 12, totalLen)
+  End While
+  Return 0
+End Function
+
+' Count <function=[^<>\s]+>\s*(?:<parameter=|</function>) matches inside
+' text[from:to] (the _QUOTED_OPEN regex).
+Private Function CQ4PQuotedOpenCount(text As Pointer, from As Integer, to As Integer) As Integer
+  Dim cnt As Integer = 0
+  Dim i As Integer = from
+  While i < to Do
+    Dim f As Integer = CQ4PFind("<function=", text, i, to)
+    If f < 0 Then
+      Break
+    End If
+    Dim j As Integer = f + 10
+    Dim k As Integer = j
+    While k < to Do
+      Dim c As Integer = Long(text(k)) And 255
+      If (c = 60) Or (c = 62) Or CQ4IsWs(c) Then
+        Break
+      End If
+      k = k + 1
+    End While
+    If k = j Then
+      i = f + 1
+      Continue
+    End If
+    If (k >= to) Or ((Long(text(k)) And 255) <> 62) Then
+      i = f + 1
+      Continue
+    End If
+    k = k + 1
+    While k < to Do
+      If Not CQ4IsWs(Long(text(k)) And 255) Then
+        Break
+      End If
+      k = k + 1
+    End While
+    If (k + 11) <= to Then
+      If CQ4PStartsWith(AddressOf(text(k)), "<parameter=") Then
+        cnt = cnt + 1
+        i = k + 11
+        Continue
+      End If
+      If CQ4PStartsWith(AddressOf(text(k)), "</function>") Then
+        cnt = cnt + 1
+        i = k + 11
+        Continue
+      End If
+    End If
+    i = f + 1
+  End While
+  Return cnt
+End Function
+
+' Is text[start:] a (proper, non-empty) prefix of tag?
+Private Function CQ4PTagPrefixStarts(text As Pointer, start As Integer, totalLen As Integer, tag As Pointer) As Boolean
+  Dim tl As Integer = StrLen(tag)
+  If start >= totalLen Then
+    Return False
+  End If
+  Dim avail As Integer = totalLen - start
+  If avail >= tl Then
+    Return False
+  End If
+  Dim k As Integer = 0
+  While k < avail Do
+    If (Long(text(start + k)) And 255) <> (Long(tag(k)) And 255) Then
+      Return False
+    End If
+    k = k + 1
+  End While
+  Return True
+End Function
+
+' param_end (final=True): the structural </parameter. close for a value.
+Private Function CQ4PparamEnd(text As Pointer, totalLen As Integer, nameParam As Pointer) As Integer
+  Dim at As Integer = CQ4PFind("</parameter>", text, 0, totalLen)
+  Dim fallback As Integer = -1
+  While at >= 0 Do
+    ' after = text[at+12:].lstrip()
+    Dim st As Integer = at + 12
+    While st < totalLen Do
+      If Not CQ4IsWs(Long(text(st)) And 255) Then
+        Break
+      End If
+      st = st + 1
+    End While
+    Dim candidate As Integer = -1
+    If CQ4PFind("<parameter=", text, st, totalLen) = st Then
+      Dim gt As Integer = CQ4PFind(">", text, st + 11, totalLen)
+      If gt < 0 Then
+        candidate = at
+      Else
+        If IsNull(nameParam) Then
+          candidate = at
+        Else
+          Dim seg As Pointer = CQ4PCopyN(AddressOf(text(st + 11)), gt - (st + 11))
+          If Not IsNull(seg) Then
+            Dim nm As Pointer = CQ4Strip(ByRef g_q4pArena, seg)
+            If Not StrEq(nm, nameParam) Then
+              candidate = at
+            End If
+          End If
+        End If
+      End If
+    Else
+      If CQ4PFind("</function>", text, st, totalLen) = st Then
+        Dim fce As Integer = CQ4PFullCloseEnd(text, at, totalLen)
+        If fce >= 0 Then
+          Dim again As Integer = CQ4PClosesAgain(text, fce, totalLen)
+          If again = 1 Then
+            candidate = -1
+          Else
+            candidate = at
+          End If
+        Else
+          candidate = at
+        End If
+      Else
+        If CQ4PBlank(text, st, totalLen) Then
+          candidate = at
+        Else
+          If CQ4PTagPrefixStarts(text, st, totalLen, "<parameter=") Then
+            candidate = at
+          Else
+            If CQ4PTagPrefixStarts(text, st, totalLen, "</function>") Then
+              candidate = at
+            End If
+          End If
+        End If
+      End If
+    End If
+    If candidate <> -1 Then
+      If CQ4PQuotedOpenCount(text, 0, at) <= CQ4PCountSub("</function>", text, 0, at) Then
+        Return at
+      End If
+      If fallback < 0 Then
+        fallback = at
+      End If
+    End If
+    at = CQ4PFind("</parameter>", text, at + 12, totalLen)
+  End While
+  Return fallback
+End Function
+
+' =============================================================================
+' parse_tool_call
+' =============================================================================
+
+Private Function CQ4PparseToolCall(body As Pointer, bodyLen As Integer, schemaId As Integer) As Integer
+  Dim s As Pointer = CQ4Strip(ByRef g_q4pArena, body)
+  Dim sl As Integer = StrLen(s)
+  If sl < 10 Then
+    Return -1
+  End If
+  If Not CQ4PStartsWith(s, "<function=") Then
+    Return -1
+  End If
+  Dim gt As Integer = CQ4PFind(">", s, 10, sl)
+  If gt < 0 Then
+    Return -1
+  End If
+  If g_q4pCallCount >= CQ4P_MAX_CALLS2 Then
+    CQ4Fail(CQ4_ERR_RANGE, "too many tool calls")
+    Return -1
+  End If
+  Dim nameStr As Pointer = CQ4PCopyN(AddressOf(s(10)), gt - 10)
+  Dim argBase As Integer = g_q4pArgCount
+  Dim propsId As Integer = CQ4PToolProps(schemaId)
+  ' rest walks from gt+1; Python slices it each iteration
+  Dim restOff As Integer = gt + 1
+  While True Do
+    Dim p As Integer = CQ4PFind("<parameter=", s, restOff, sl)
+    If p < 0 Then
+      ' success: commit the call
+      g_q4pCallName(g_q4pCallCount) = nameStr
+      g_q4pCallArgStart(g_q4pCallCount) = argBase
+      g_q4pCallArgCnt(g_q4pCallCount) = g_q4pArgCount - argBase
+      g_q4pCallCount = g_q4pCallCount + 1
+      Return 0
+    End If
+    Dim pgt As Integer = CQ4PFind(">", s, p + 11, sl)
+    If pgt < 0 Then
+      g_q4pArgCount = argBase
+      Return -1
+    End If
+    Dim pname As Pointer = CQ4PCopyN(AddressOf(s(p + 11)), pgt - (p + 11))
+    restOff = pgt + 1
+    Dim propId As Integer = CQ4PPropFor(propsId, pname)
+    Dim keepReopen As Integer = 0
+    If propId < 0 Then
+      keepReopen = 1
+    Else
+      If (CQ4PTextKinds(propId) And 1) <> 0 Then
+        keepReopen = 1
+      End If
+    End If
+    ' concat = rest + "\n" + </tool_call>
+    Dim oldOff As Integer = restOff
+    Dim curLen As Integer = sl - restOff
+    Dim concat As Pointer = ArenaAllocBytes(ByRef g_q4pArena, curLen + 14)
+    If IsNull(concat) Then
+      g_q4pArgCount = argBase
+      CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+      Return -1
+    End If
+    Dim k As Integer = 0
+    While k < curLen Do
+      concat(k) = s(oldOff + k)
+      k = k + 1
+    End While
+    concat(curLen) = 10
+    Dim closeTag As Pointer = "</tool_call>"
+    k = 0
+    While k < 11 Do
+      concat(curLen + 1 + k) = closeTag(k)
+      k = k + 1
+    End While
+    concat(curLen + 12) = 0
+    Dim nameParam As Pointer = 0
+    If keepReopen = 1 Then
+      nameParam = CQ4Strip(ByRef g_q4pArena, pname)
+    End If
+    Dim endAt As Integer = CQ4PparamEnd(concat, curLen + 12, nameParam)
+    If endAt >= curLen Then
+      endAt = -1
+    End If
+    Dim valueLen As Integer = 0
+    If endAt >= 0 Then
+      valueLen = endAt
+      restOff = oldOff + endAt + 12
+    Else
+      valueLen = curLen
+      restOff = oldOff + curLen
+    End If
+    ' strip one leading and one trailing newline from the value
+    Dim vStart As Integer = oldOff
+    If valueLen > 0 Then
+      If (Long(s(vStart)) And 255) = 10 Then
+        vStart = vStart + 1
+        valueLen = valueLen - 1
+      End If
+    End If
+    If valueLen > 0 Then
+      If (Long(s(vStart + valueLen - 1)) And 255) = 10 Then
+        valueLen = valueLen - 1
+      End If
+    End If
+    CQ4PDecodeParam(pname, PtrAdd(s, vStart), valueLen, propId)
+    If g_q4Failed = 1 Then
+      g_q4pArgCount = argBase
+      Return -1
+    End If
+  End While
+End Function
+
+' =============================================================================
+' the reply parse
+' =============================================================================
+
+Public Sub CQ4ParseReset(thinking As Integer, toolsDoc As JsonDoc, toolsId As Integer)
+  If g_q4pAlive = 1 Then
+    ArenaDestroy(ByRef g_q4pArena)
+    g_q4pAlive = 0
+  End If
+  g_q4pArena = ArenaCreate(1048576)
+  g_q4pAlive = 1
+  g_q4pToolsDoc = toolsDoc
+  g_q4pToolsId = toolsId
+  g_q4pState = CQ4P_ST_REASONING
+  If thinking = 0 Then
+    g_q4pState = CQ4P_ST_CONTENT
+  End If
+  g_q4pThinkOpen = 0
+  g_q4pLead = 0
+  g_q4pCallCount = 0
+  g_q4pArgCount = 0
+  g_q4pReasonLen = 0
+  g_q4pContentLen = 0
+  CQ4PResetTrack()
+End Sub
+
+Public Function CQ4ParseReply(text As Pointer) As Integer
+  If (g_q4pAlive = 0) Or IsNull(text) Then
+    Return CQ4_ERR_RANGE
+  End If
+  g_q4Failed = 0
+  g_q4pText = text
+  g_q4pLen = StrLen(text)
+  g_q4pPos = 0
+  g_q4pReasonCap = g_q4pLen + 64
+  g_q4pContentCap = g_q4pLen + 64
+  g_q4pReasonBuf = ArenaAllocBytes(ByRef g_q4pArena, g_q4pReasonCap + 1)
+  g_q4pContentBuf = ArenaAllocBytes(ByRef g_q4pArena, g_q4pContentCap + 1)
+  If IsNull(g_q4pReasonBuf) Or IsNull(g_q4pContentBuf) Then
+    CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+    Return g_q4ErrCode
+  End If
+  g_q4pReasonLen = 0
+  g_q4pContentLen = 0
+
+  While g_q4pPos < g_q4pLen Do
+    If (g_q4pState = CQ4P_ST_REASONING) Or ((g_q4pState = CQ4P_ST_CONTENT) And (g_q4pThinkOpen = 1)) Then
+      ' --- reasoning branch ---
+      If g_q4pLead = 1 Then
+        g_q4pLead = 0
+        While g_q4pPos < g_q4pLen Do
+          If (Long(g_q4pText(g_q4pPos)) And 255) <> 10 Then
+            Break
+          End If
+          g_q4pPos = g_q4pPos + 1
+        End While
+      End If
+      Dim i As Integer = CQ4PFindMark(CQ4P_MK_THINK_CLOSE, g_q4pText, g_q4pPos, g_q4pLen)
+      Dim c As Integer = CQ4PFindMark(CQ4P_MK_CALL_OPEN, g_q4pText, g_q4pPos, g_q4pLen)
+      If (c >= 0) And ((i < 0) Or (c < i)) Then
+        ' a call opener inside the thinking: is it the model's call?
+        CQ4PSnapTrack()
+        If c > g_q4pPos Then
+          CQ4PTrack(g_q4pText, g_q4pPos, c)
+        End If
+        Dim opens As Integer = 0
+        If (Not CQ4PInCode()) Then
+          If CQ4PBlank(AddressOf(g_q4pLine(0)), 0, g_q4pLineLen) Then
+            opens = 1
+          End If
+        End If
+        CQ4PRestoreTrack()
+        If opens = 1 Then
+          ' rest = text[c+4:].lstrip()
+          Dim rs As Integer = c + 4
+          While rs < g_q4pLen Do
+            If Not CQ4IsWs(Long(g_q4pText(rs)) And 255) Then
+              Break
+            End If
+            rs = rs + 1
+          End While
+          If (g_q4pLen - rs) < 10 Then
+            ' the name has not arrived: with final text it never can —
+            ' the opener is text the model writes about
+            CQ4PEmitRange(0, g_q4pText, g_q4pPos, c + 4)
+            g_q4pPos = c + 4
+            Continue
+          End If
+          If Not CQ4PStartsWith(PtrAdd(g_q4pText, rs), "<function=") Then
+            CQ4PEmitRange(0, g_q4pText, g_q4pPos, c + 4)
+            g_q4pPos = c + 4
+            Continue
+          End If
+          If c > g_q4pPos Then
+            CQ4PEmitRange(0, g_q4pText, g_q4pPos, c)
+          End If
+          g_q4pThinkOpen = 1
+          g_q4pLead = 0
+          CQ4PResetTrack()
+          g_q4pPos = c + 4
+          g_q4pState = CQ4P_ST_CALL
+          Continue
+        End If
+        ' not a call: the opener is reasoning text
+        CQ4PEmitRange(0, g_q4pText, g_q4pPos, c + 4)
+        g_q4pPos = c + 4
+        Continue
+      End If
+      If i < 0 Then
+        ' no more tags: the rest is reasoning (the loop condition ends
+        ' the pass: g_q4pPos is at the end)
+        CQ4PEmitRange(0, g_q4pText, g_q4pPos, g_q4pLen)
+        g_q4pPos = g_q4pLen
+      Else
+        ' by_id: a think close is never a quoted mention
+        If i > g_q4pPos Then
+          CQ4PEmitRange(0, g_q4pText, g_q4pPos, i)
+        End If
+        g_q4pPos = i + 4
+        g_q4pState = CQ4P_ST_CONTENT
+        g_q4pLead = 0
+        g_q4pThinkOpen = 0
+        Dim nl(2) As Byte
+        nl(0) = 10
+        CQ4PTrack(AddressOf(nl(0)), 0, 1)
+        CQ4PResetTrackKeepFence()
+      End If
+      Continue
+    End If
+
+    If g_q4pState = CQ4P_ST_CONTENT Then
+      ' --- content branch ---
+      If g_q4pLead = 1 Then
+        g_q4pLead = 0
+        While g_q4pPos < g_q4pLen Do
+          If (Long(g_q4pText(g_q4pPos)) And 255) <> 10 Then
+            Break
+          End If
+          g_q4pPos = g_q4pPos + 1
+        End While
+      End If
+      Dim i2 As Integer = CQ4PFindMark(CQ4P_MK_CALL_OPEN, g_q4pText, g_q4pPos, g_q4pLen)
+      If i2 < 0 Then
+        CQ4PEmitRange(1, g_q4pText, g_q4pPos, g_q4pLen)
+        g_q4pPos = g_q4pLen
+      Else
+        If i2 > g_q4pPos Then
+          CQ4PEmitRange(1, g_q4pText, g_q4pPos, i2)
+        End If
+        g_q4pPos = i2 + 4
+        g_q4pState = CQ4P_ST_CALL
+      End If
+      Continue
+    End If
+
+    ' --- call branch ---
+    Dim i3 As Integer = CQ4PFindMark(CQ4P_MK_CALL_CLOSE, g_q4pText, g_q4pPos, g_q4pLen)
+    If i3 < 0 Then
+      ' an unterminated call becomes content: the opener mark + the body
+      CQ4PEmitMarkRaw(1, CQ4P_MK_CALL_OPEN)
+      CQ4PEmitRange(1, g_q4pText, g_q4pPos, g_q4pLen)
+      g_q4pPos = g_q4pLen
+      Continue
+    End If
+    Dim bodyStart As Integer = g_q4pPos
+    Dim bodyLen As Integer = i3 - bodyStart
+    g_q4pPos = i3 + 4
+    ' the body is a slice of the input text: copy it to an exact
+    ' NUL-terminated arena string before any length-based operation
+    Dim bodyStr As Pointer = CQ4PCopyN(PtrAdd(g_q4pText, bodyStart), bodyLen)
+    If IsNull(bodyStr) Then
+      CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+      Return g_q4ErrCode
+    End If
+    ' the name for the schema lookup: body.strip()[10:] up to ">"
+    Dim bs As Pointer = CQ4Strip(ByRef g_q4pArena, bodyStr)
+    Dim schemaId As Integer = -1
+    If StrLen(bs) >= 10 Then
+      Dim gt2 As Integer = CQ4PFind(">", bs, 10, StrLen(bs))
+      If gt2 >= 0 Then
+        schemaId = CQ4PToolByName(CQ4PCopyN(AddressOf(bs(10)), gt2 - 10))
+      Else
+        schemaId = CQ4PToolByName(CQ4PCopyN(AddressOf(bs(10)), StrLen(bs) - 10))
+      End If
+    Else
+      schemaId = CQ4PToolByName("")
+    End If
+    If CQ4PparseToolCall(bodyStr, bodyLen, schemaId) <> 0 Then
+      ' a call that does not parse is text: the tags go back as their text
+      Dim whichKind As Integer = 1
+      If g_q4pThinkOpen = 1 Then
+        whichKind = 0
+      End If
+      CQ4PEmitMarkRaw(whichKind, CQ4P_MK_CALL_OPEN)
+      CQ4PEmitRaw(whichKind, PtrAdd(g_q4pText, bodyStart), bodyLen)
+      CQ4PEmitMarkRaw(whichKind, CQ4P_MK_CALL_CLOSE)
+      g_q4pState = CQ4P_ST_CONTENT
+      g_q4pLead = 1
+      Continue
+    End If
+    g_q4pState = CQ4P_ST_CONTENT
+    g_q4pLead = 1
+  End While
+
+  If g_q4Failed = 1 Then
+    Return g_q4ErrCode
+  End If
+
+  ' marks back as tags in the outputs
+  Dim rtext As Pointer = CQ4PUnmark(g_q4pReasonBuf, g_q4pReasonLen)
+  If IsNull(rtext) Then
+    Return g_q4ErrCode
+  End If
+  g_q4pReasonBuf = rtext
+  Dim ctext As Pointer = CQ4PUnmark(g_q4pContentBuf, g_q4pContentLen)
+  If IsNull(ctext) Then
+    Return g_q4ErrCode
+  End If
+  g_q4pContentBuf = ctext
+  ' and in the call names / string arguments
+  Dim ci As Integer = 0
+  While ci < g_q4pCallCount Do
+    If Not IsNull(g_q4pCallName(ci)) Then
+      Dim nm As Pointer = CQ4PUnmark(g_q4pCallName(ci), StrLen(g_q4pCallName(ci)))
+      If Not IsNull(nm) Then
+        g_q4pCallName(ci) = nm
+      End If
+    End If
+    Dim aj As Integer = g_q4pCallArgStart(ci)
+    Dim kend As Integer = aj + g_q4pCallArgCnt(ci)
+    While aj < kend Do
+      If g_q4pArgKind(aj) = 5 Then
+        If Not IsNull(g_q4pArgStr(aj)) Then
+          Dim av As Pointer = CQ4PUnmark(g_q4pArgStr(aj), StrLen(g_q4pArgStr(aj)))
+          If Not IsNull(av) Then
+            g_q4pArgStr(aj) = av
+          End If
+        End If
+      End If
+      aj = aj + 1
+    End While
+    ci = ci + 1
+  End While
+  Return CQ4_OK
+End Function
+
+Public Function CQ4ParseReasoning() As Pointer
+  If g_q4pReasonLen = 0 Then
+    Return ""
+  End If
+  Return g_q4pReasonBuf
+End Function
+
+Public Function CQ4ParseContent() As Pointer
+  If g_q4pContentLen = 0 Then
+    Return ""
+  End If
+  Return g_q4pContentBuf
+End Function
+
+Public Function CQ4ParseCallCount() As Integer
+  Return g_q4pCallCount
+End Function
+
+Public Function CQ4ParseCallName(i As Integer) As Pointer
+  If (i < 0) Or (i >= g_q4pCallCount) Then
+    Return 0
+  End If
+  Return g_q4pCallName(i)
+End Function
+
+Public Function CQ4ParseCallArgCount(i As Integer) As Integer
+  If (i < 0) Or (i >= g_q4pCallCount) Then
+    Return 0
+  End If
+  Return g_q4pCallArgCnt(i)
+End Function
+
+Private Function CQ4PArgAt(i As Integer, j As Integer) As Integer
+  If (i < 0) Or (i >= g_q4pCallCount) Then
+    Return -1
+  End If
+  If j < 0 Then
+    Return -1
+  End If
+  Dim at As Integer = g_q4pCallArgStart(i) + j
+  If at >= (g_q4pCallArgStart(i) + g_q4pCallArgCnt(i)) Then
+    Return -1
+  End If
+  Return at
+End Function
+
+Public Function CQ4ParseCallArgKey(i As Integer, j As Integer) As Pointer
+  Dim at As Integer = CQ4PArgAt(i, j)
+  If at < 0 Then
+    Return 0
+  End If
+  Return g_q4pArgKey(at)
+End Function
+
+Public Function CQ4ParseCallArgKind(i As Integer, j As Integer) As Integer
+  Dim at As Integer = CQ4PArgAt(i, j)
+  If at < 0 Then
+    Return 0
+  End If
+  Return g_q4pArgKind(at)
+End Function
+
+Public Function CQ4ParseCallArgStr(i As Integer, j As Integer) As Pointer
+  Dim at As Integer = CQ4PArgAt(i, j)
+  If at < 0 Then
+    Return 0
+  End If
+  Return g_q4pArgStr(at)
+End Function
+
+Public Function CQ4ParseCallArgDoc(i As Integer, j As Integer) As JsonDoc
+  Dim emptyDoc As JsonDoc
+  Dim at As Integer = CQ4PArgAt(i, j)
+  If at < 0 Then
+    Return emptyDoc
+  End If
+  Return g_q4pArgDoc(at)
+End Function
+
+Public Function CQ4ParseCallArgNode(i As Integer, j As Integer) As Integer
+  Dim at As Integer = CQ4PArgAt(i, j)
+  If at < 0 Then
+    Return -1
+  End If
+  Return g_q4pArgNode(at)
+End Function
+
+Public Sub CQ4ParseDestroy()
+  If g_q4pAlive = 1 Then
+    ArenaDestroy(ByRef g_q4pArena)
+    g_q4pAlive = 0
+  End If
+End Sub
