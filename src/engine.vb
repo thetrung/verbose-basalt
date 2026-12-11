@@ -26,8 +26,9 @@ Include "sync.vb"
 Include "threads.vb"   ' ThreadSpawn/ThreadJoin — no more per-repo pthread FFI
 
 ' Library version marker: 0 = skeleton, 1 = P0.2 M1 (engine supervisor core),
-' 2 = P0.2 M2 (crash detection, restart policy, silence watchdog).
-Public Static BASALT_SERVE_VERSION As Long = 2
+' 2 = P0.2 M2 (crash detection, restart policy, silence watchdog),
+' 3 = P0.3 (config parsing, engine argv, --list-flags validation).
+Public Static BASALT_SERVE_VERSION As Long = 3
 
 ' Extra libc FFI (real symbols; duplicate Declare across units is legal).
 Declare Function read(fd As Integer, buf As Pointer, count As Long) As Long

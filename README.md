@@ -58,9 +58,28 @@ qwen4-first scope (see `Documents/BASALT_VERBOSE_REWRITE.md`):
   consecutive green runs. Mock crash/hang modes are prompt-triggered
   (CRASHME/HANGME) — deterministic across restarts.
 
+**P0.3 landed** — config parsing + engine argv + flag validation (`src/config.vb`):
+
+- `CfgLoad` parses the v2 `basalt_config.json` (version/server/engine/
+  models), ported from `serve/config.py`: key normalization, entry-wins
+  over the shared `engine` section, bool switches, path resolution
+  against the config file's dir (with `~` expansion), api-key refusal,
+  version gating. Server options: port/host (defaults 8080/127.0.0.1).
+- Wired model options: gpu/gpu-mode/gpu-share, max-running, kv-pool.
+  Unwired MODEL_OPTIONS are kept as server-option words for P0.5/P0.6.
+- `CfgEngineFlags` runs the engine's own `--list-flags` (no GPU) and
+  splits the `--` words; `CfgValidateModel` refuses flags the binary
+  does not list. An unrunnable binary skips validation (Python parity);
+  a binary that lists nothing is an error.
+- `CfgBuildArgv` assembles `[bin, --serve, --model, <abs>, <words>,
+  --grammar on]` — the exact argv the Python server builds for the
+  checked-in config.
+- Tests: +12 (`tests/test_config.vb`) against the mock engine's new
+  `--list-flags`. 24 tests, 3/3 suites, two consecutive green runs.
+
 Still Python-today: the running service is Basalt's Python server under
-`systemd --user basalt-server.service`. Next: P0.3 config, P0.4
-tokenizer/chat encoder, P0.5 API.
+`systemd --user basalt-server.service`. Next: P0.4 tokenizer/chat
+encoder, P0.5 API.
 
 ## Build / test
 

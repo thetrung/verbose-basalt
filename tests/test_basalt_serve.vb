@@ -5,5 +5,5 @@ Include "engine.vb"
 Include "../../verbose-lang/tests/harness.vb"
 
 Test "skeleton: BASALT_SERVE_VERSION tracks the landed phase"
-  Assert BASALT_SERVE_VERSION = Long(2), "P0.2 M2 (crash detection + restart policy) landed"
+  Assert BASALT_SERVE_VERSION = Long(3), "P0.3 (config + argv + flag validation) landed"
 End Test

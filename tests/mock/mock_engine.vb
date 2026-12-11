@@ -217,6 +217,34 @@ Private Function MockPromptFind(needle As Pointer) As Boolean
   Return False
 End Function
 
+' Is the word exactly "--list-flags"?
+Private Function MockIsListFlags(s As Pointer) As Boolean
+  Dim pat(13) As Integer
+  pat(0) = 45
+  pat(1) = 45
+  pat(2) = 108
+  pat(3) = 105
+  pat(4) = 115
+  pat(5) = 116
+  pat(6) = 45
+  pat(7) = 102
+  pat(8) = 108
+  pat(9) = 97
+  pat(10) = 103
+  pat(11) = 115
+  pat(12) = 0
+  Dim i As Integer = 0
+  While i < 12 Do
+    Dim sc As Integer = s(i)
+    If sc <> pat(i) Then
+      Return False
+    End If
+    i = i + 1
+  End While
+  Dim endc As Integer = s(12)
+  Return endc = 0
+End Function
+
 ' Is the line exactly "QUIT"?
 Private Function MockIsQuit(line As Pointer) As Boolean
   Return (line(0) = 81) And (line(1) = 85) And (line(2) = 73) And (line(3) = 84) And (line(4) = 0)
@@ -227,7 +255,27 @@ Private Function MockIsStop(line As Pointer) As Boolean
   Return (line(0) = 83) And (line(1) = 84) And (line(2) = 79) And (line(3) = 80) And (line(4) = 0)
 End Function
 
-Public Function main() As Integer
+Public Function main(argc As Integer, argv() As Pointer) As Integer
+  ' --list-flags: answer with the flags this stand-in accepts (what the
+  ' config validator tests drive), then exit before the protocol loop.
+  If argc >= 2 Then
+    If MockIsListFlags(argv(1)) Then
+      MockOut("--serve")
+      MockOut("--model")
+      MockOut("--kv")
+      MockOut("--max-context")
+      MockOut("--gpu")
+      MockOut("--gpu-mode")
+      MockOut("--gpu-share")
+      MockOut("--grammar")
+      MockOut("--max-running")
+      MockOut("--kv-pool")
+      MockOut("--reproducible")
+      MockOut("--seed")
+      MockOut("--version")
+      Return 0
+    End If
+  End If
   ' --- startup: one stderr line, then INFO + READY (skippable) ---
   Dim sefd As Integer = open("/dev/stderr", 1, 0)
   If sefd >= 0 Then
