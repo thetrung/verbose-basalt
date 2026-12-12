@@ -347,7 +347,15 @@ Private Function ChatHttpHandler(req As HttpRequest, ByRef conn As HttpConn) As 
   If strcmp(req.Path, "/v1/chat/completions") = 0 Then
     Dim a As Arena = ArenaCreate(4194304)
     Dim out As ChatOut
-    Dim doc As JsonDoc = JsonParse(ByRef a, req.Body)
+    ' the body aliases the read buffer: copy it, NUL-terminated
+    Dim bodyCopy As Pointer = ArenaAllocBytes(ByRef a, req.BodyLen + 1)
+    Dim bi As Long = 0
+    While bi < req.BodyLen Do
+      bodyCopy(bi) = req.Body(bi)
+      bi = bi + 1
+    End While
+    bodyCopy(req.BodyLen) = 0
+    Dim doc As JsonDoc = JsonParse(ByRef a, bodyCopy)
     If Not doc.ok Then
       conn.Status = 400
       HttpRespHeader(ByRef conn, "Content-Type", "application/json")

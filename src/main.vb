@@ -1,13 +1,346 @@
-' verbose-basalt: CLI entry point (skeleton — P0 not implemented yet)
+' verbose-basalt src/main.vb — P0.6: the CLI and the serve wiring.
+'
+'   verbose-basalt serve --config FILE [--engine BIN]
+'   verbose-basalt --version | --help
+'
+' serve (server.py + startup.py's shape, MVP scope):
+'   1. the config (CfgLoad v2); the FIRST model is served (the multi-model
+'      router is P3), its alias names the responses;
+'   2. the tokenizer loads from the model pack;
+'   3. the engine argv comes from CfgBuildArgv + the unwired MODEL_OPTIONS
+'      words (CfgServerOption*); flag validation through the binary's own
+'      --list-flags (CfgEngineFlags/CfgValidateModel);
+'   4. the engine starts (crash -> respawn, capped at 3; the silence
+'      watchdog keeps its 300 s default), its stderr pumped into
+'      $HOME/.cache/verbose-basalt/engine.log;
+'   5. verbose-http listens on server.host/server.port and routes:
+'        GET  /health            (api/health too)
+'        GET  /v1/models         (/models too)
+'        POST /v1/chat/completions
+'      anything else is a 404 in the handler's not-found shape.
+'
+' Divergences (documented):
+' - No auth: the live config carries no api key (config.py refuses key
+'   keys in a file); security.py's api-key/own-page/CORS layer lands with
+'   the P1 UI parity work.
+' - No signal handling yet: SIGTERM kills the process; the engine's stdin
+'   pipe closes with it and the engine exits on EOF. The graceful
+'   drain (EngQuit after the last request) lands with the streaming
+'   emitter milestone.
+' - SSE emits after the final parse (openai_chunks' chunk sequence, batched
+'   timing); the incremental emitter + client cancel is the follow-up.
+' - /health while the engine is not READY reads 503 "loading" (the startup
+'   registry's shape, without the progress figures).
 
+Include "config.vb"
 Include "engine.vb"
+Include "chat.vb"
+Include "http.vb"
 Include "strings.vb"
 
+Declare Function getenv(name As Pointer) As Pointer
+
+Private Static g_serveAlias As Pointer = 0
+Private Static g_serveCreated As Long = 0
+
+' =============================================================================
+' Routes
+' =============================================================================
+
+' One JSON response: status + content type + length + body + finish.
+Private Sub ServeJson(ByRef conn As HttpConn, status As Integer, body As Pointer)
+  conn.Status = status
+  HttpRespHeader(ByRef conn, "Content-Type", "application/json")
+  HttpRespContentLength(ByRef conn, Long(StrLen(body)))
+  HttpRespBody(ByRef conn, body, Long(StrLen(body)))
+  HttpRespFinish(ByRef conn)
+End Sub
+
+Private Function ServeNotFound(ByRef conn As HttpConn) As Integer
+  ServeJson(ByRef conn, 404, "{\"error\": {\"message\": \"not found\"}}")
+  Return 0
+End Function
+
+' GET /health — the engine READY's shape (service.py's health body, MVP set).
+Private Function ServeHealth(ByRef conn As HttpConn) As Integer
+  Dim a As Arena = ArenaCreate(65536)
+  Dim w As JsonWriter = JwNew(ByRef a, 4096)
+  If w.overflow Then
+    ArenaDestroy(ByRef a)
+    ServeJson(ByRef conn, 500, "{\"error\": {\"type\": \"server_error\", \"message\": \"out of memory\"}}")
+    Return 0
+  End If
+  If EngIsReady() Then
+    conn.Status = 200
+    JwPutStr(ByRef w, "{\"status\": \"ok\", \"max_context\": ")
+    JwPutLongRaw(ByRef w, EngReadyCtx())
+  Else
+    conn.Status = 503
+    HttpRespHeader(ByRef conn, "Retry-After", "5")
+    JwPutStr(ByRef w, "{\"status\": \"loading\", \"max_context\": ")
+    JwPutLongRaw(ByRef w, Long(0))
+  End If
+  JwPutStr(ByRef w, ", \"model\": ")
+  JwPutEscapedBytes(ByRef w, g_serveAlias, StrLen(g_serveAlias))
+  JwPutStr(ByRef w, ", \"images\": false, \"api_key\": false, ")
+  If EngIsReady() Then
+    JwPutStr(ByRef w, "\"loaded\": true, \"loading\": false")
+  Else
+    JwPutStr(ByRef w, "\"loaded\": false, \"loading\": true")
+  End If
+  JwPutStr(ByRef w, ", \"service\": \"basalt\", \"percent\": null, \"swap\": null}")
+  If w.overflow Then
+    ArenaDestroy(ByRef a)
+    ServeJson(ByRef conn, 500, "{\"error\": {\"type\": \"server_error\", \"message\": \"out of memory\"}}")
+    Return 0
+  End If
+  Dim body As Pointer = JwFinish(ByRef w)
+  HttpRespHeader(ByRef conn, "Content-Type", "application/json")
+  HttpRespContentLength(ByRef conn, Long(StrLen(body)))
+  HttpRespBody(ByRef conn, body, Long(StrLen(body)))
+  HttpRespFinish(ByRef conn)
+  ArenaDestroy(ByRef a)
+  Return 0
+End Function
+
+' GET /v1/models — service.model_entry's row for the served model.
+Private Function ServeModels(ByRef conn As HttpConn) As Integer
+  Dim a As Arena = ArenaCreate(65536)
+  Dim w As JsonWriter = JwNew(ByRef a, 4096)
+  If w.overflow Then
+    ArenaDestroy(ByRef a)
+    ServeJson(ByRef conn, 500, "{\"error\": {\"type\": \"server_error\", \"message\": \"out of memory\"}}")
+    Return 0
+  End If
+  ' the row (written once, then duplicated into data + models)
+  Dim row As Pointer = 0
+  ' -- build the row into its own writer --
+  Dim rw As JsonWriter = JwNew(ByRef a, 2048)
+  JwPutStr(ByRef rw, "{\"id\": ")
+  JwPutEscapedBytes(ByRef rw, g_serveAlias, StrLen(g_serveAlias))
+  JwPutStr(ByRef rw, ", \"object\": \"model\", \"created\": ")
+  JwPutLongRaw(ByRef rw, g_serveCreated)
+  JwPutStr(ByRef rw, ", \"owned_by\": \"basalt\", \"source\": \"preset\", \"status\": {\"value\": ")
+  If EngIsReady() Then
+    JwPutStr(ByRef rw, "\"loaded\"")
+  Else
+    JwPutStr(ByRef rw, "\"unloaded\"")
+  End If
+  JwPutStr(ByRef rw, "}, \"asleep\": false, \"meta\": {\"n_ctx\": ")
+  JwPutLongRaw(ByRef rw, EngReadyCtx())
+  JwPutStr(ByRef rw, "}, \"architecture\": {\"input_modalities\": [\"text\"], \"output_modalities\": [\"text\"]}, \"reasoning\": {\"supported_efforts\": [\"max\", \"xhigh\", \"high\", \"medium\", \"low\", \"none\"]}")
+  If EngIsReady() Then
+    JwPutStr(ByRef rw, ", \"context_length\": ")
+    JwPutLongRaw(ByRef rw, EngReadyCtx())
+  End If
+  JwPutStr(ByRef rw, "}")
+  If rw.overflow Then
+    ArenaDestroy(ByRef a)
+    ServeJson(ByRef conn, 500, "{\"error\": {\"type\": \"server_error\", \"message\": \"out of memory\"}}")
+    Return 0
+  End If
+  row = JwFinish(ByRef rw)
+  ' the list
+  JwPutStr(ByRef w, "{\"object\": \"list\", \"data\": [")
+  JwPutStr(ByRef w, row)
+  JwPutStr(ByRef w, "], \"models\": [")
+  JwPutStr(ByRef w, row)
+  JwPutStr(ByRef w, "]}")
+  If w.overflow Then
+    ArenaDestroy(ByRef a)
+    ServeJson(ByRef conn, 500, "{\"error\": {\"type\": \"server_error\", \"message\": \"out of memory\"}}")
+    Return 0
+  End If
+  Dim body As Pointer = JwFinish(ByRef w)
+  ServeJson(ByRef conn, 200, body)
+  ArenaDestroy(ByRef a)   ' after the write: the body is arena-owned
+  Return 0
+End Function
+
+' POST /v1/chat/completions — the body through the pipeline, the answer out.
+Private Function ServeChat(ByRef conn As HttpConn, req As HttpRequest) As Integer
+  Dim a As Arena = ArenaCreate(8388608)
+  ' the body aliases the connection's read buffer, NUL-termination unknown:
+  ' copy it into the arena, terminated
+  Dim bodyCopy As Pointer = ArenaAllocBytes(ByRef a, req.BodyLen + 1)
+  If IsNull(bodyCopy) Then
+    ArenaDestroy(ByRef a)
+    ServeJson(ByRef conn, 500, "{\"error\": {\"type\": \"server_error\", \"message\": \"out of memory\"}}")
+    Return 0
+  End If
+  Dim bi As Long = 0
+  While bi < req.BodyLen Do
+    bodyCopy(bi) = req.Body(bi)
+    bi = bi + 1
+  End While
+  bodyCopy(req.BodyLen) = 0
+  Dim doc As JsonDoc = JsonParse(ByRef a, bodyCopy)
+  If Not doc.ok Then
+    ArenaDestroy(ByRef a)
+    ServeJson(ByRef conn, 400, "{\"error\": {\"type\": \"invalid_request_error\", \"message\": \"the request body is not valid JSON\"}}")
+    Return 0
+  End If
+  Dim out As ChatOut
+  ChatCompletions(ByRef a, doc, doc.root, ByRef out)
+  If StrEq(out.contentType, "text/event-stream") Then
+    ' the pre-framed SSE stream rides a chunked response (the framing is
+    ' transparent to the client)
+    conn.Status = 200
+    HttpRespHeader(ByRef conn, "Content-Type", "text/event-stream")
+    HttpRespHeader(ByRef conn, "Cache-Control", "no-cache")
+    HttpRespHeader(ByRef conn, "X-Accel-Buffering", "no")
+    HttpRespStream(ByRef conn)
+    HttpRespBody(ByRef conn, out.body, out.bodyLen)
+    HttpRespFinish(ByRef conn)
+  Else
+    ServeJson(ByRef conn, out.status, out.body)
+  End If
+  ArenaDestroy(ByRef a)
+  Return 0
+End Function
+
+Private Function ServeHandler(req As HttpRequest, ByRef conn As HttpConn) As Integer
+  If StrEq(req.Path, "/health") Or StrEq(req.Path, "/api/health") Then
+    Return ServeHealth(ByRef conn)
+  End If
+  If StrEq(req.Path, "/v1/models") Or StrEq(req.Path, "/models") Then
+    Return ServeModels(ByRef conn)
+  End If
+  If StrEq(req.Path, "/v1/chat/completions") Then
+    If StrEq(req.Method, "POST") Then
+      Return ServeChat(ByRef conn, req)
+    End If
+    ServeJson(ByRef conn, 405, "{\"error\": {\"message\": \"method not allowed\"}}")
+    Return 0
+  End If
+  Return ServeNotFound(ByRef conn)
+End Function
+
+' =============================================================================
+' serve
+' =============================================================================
+
+Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integer
+  ' --- 1. the config ---
+  Dim crc As Integer = CfgLoad(configPath)
+  If crc <> CFG_OK Then
+    Printf("verbose-basalt: %s\n", CfgErr())
+    Return 1
+  End If
+  If CfgModelCount() < 1 Then
+    Printf("verbose-basalt: the config names no model\n")
+    Return 1
+  End If
+  ' MVP: the first model (the multi-model router is P3)
+  Dim alias As Pointer = CfgModelAlias(0)
+  If IsNull(alias) Then
+    Printf("verbose-basalt: the model entry needs an alias\n")
+    Return 1
+  End If
+  Dim modelPath As Pointer = CfgModelPath(0)
+
+  ' --- 2. the tokenizer ---
+  If PkOpen(modelPath) <> PK_OK Then
+    Printf("verbose-basalt: cannot open the model pack %s\n", modelPath)
+    Return 1
+  End If
+  If TkLoadFromPack() <> TK_OK Then
+    Printf("verbose-basalt: cannot load the tokenizer from %s\n", modelPath)
+    Return 1
+  End If
+
+  ' --- 3. the engine binary + argv ---
+  Dim bin As Pointer = engineBin
+  If IsNull(bin) Then
+    bin = "bin/basalt"
+  End If
+  Dim flags(256) As Pointer
+  Dim flagCount As Integer = 0
+  Dim frc As Integer = CfgEngineFlags(bin, flags, 256, ByRef flagCount)
+  Dim haveKnown As Integer = 0
+  If frc = CFG_FLAGS_OK Then
+    haveKnown = 1
+  Else
+    If frc = CFG_FLAGS_BAD Then
+      Printf("verbose-basalt: %s lists no flags; rebuild the engine\n", bin)
+      Return 1
+    End If
+  End If
+  ' CFG_FLAGS_UNRUNNABLE: the binary cannot run — validation skipped (Python parity)
+
+  If CfgValidateModel(0, flags, flagCount, haveKnown) <> CFG_OK Then
+    Printf("verbose-basalt: %s\n", CfgErr())
+    Return 1
+  End If
+  Dim argvBuf(80) As Pointer
+  Dim argvCount As Integer = 0
+  If CfgBuildArgv(0, bin, flags, flagCount, haveKnown, 80, argvBuf, ByRef argvCount) <> 0 Then
+    Printf("verbose-basalt: %s\n", CfgErr())
+    Return 1
+  End If
+  ' the unwired MODEL_OPTIONS words ride after the built argv
+  Dim so As Integer = 0
+  While so < CfgServerOptionCount() Do
+    If argvCount >= 79 Then
+      Printf("verbose-basalt: too many engine words\n")
+      Return 1
+    End If
+    argvBuf(argvCount) = CfgServerOptionWord(so)
+    argvCount = argvCount + 1
+    so = so + 1
+  End While
+  argvBuf(argvCount) = 0
+
+  ' --- 4. the engine log: $HOME/.cache/verbose-basalt/engine.log ---
+  Dim logPath As Pointer = 0
+  Dim home As Pointer = getenv("HOME")
+  If Not IsNull(home) Then
+    logPath = home & "/.cache/verbose-basalt/engine.log"
+  End If
+
+  ' --- 5. the engine up (crash -> respawn, capped) ---
+  EngSetRestartPolicy(1, 3)
+  Dim erc As Integer = EngStart(bin, 0, AddressOf(argvBuf(0)), logPath, 900000)
+  If erc <> ENG_OK Then
+    Printf("verbose-basalt: the engine did not start (rc=%d)\n", erc)
+    Return 1
+  End If
+
+  ' --- 6. serve ---
+  ChatSetModel(alias)
+  ChatInit()
+  Dim tv(16) As Byte
+  g_serveCreated = time(AddressOf(tv(0)))
+  g_serveAlias = alias
+
+  Dim opts As HttpServerOptions
+  opts.Host = CfgHost()
+  opts.Port = CfgPort()
+  opts.Handler = AddressOf(ServeHandler)
+  opts.MaxBody = 16777216
+  opts.ReadTimeoutMs = 120000
+  If Not HttpServerStart(ByRef opts) Then
+    Printf("verbose-basalt: cannot listen on %s:%d\n", CfgHost(), CfgPort())
+    EngQuit()
+    Return 1
+  End If
+  Printf("verbose-basalt: serving %s on http://%s:%d\n", alias, CfgHost(), CfgPort())
+  HttpServerRun()
+  HttpServerStop()
+  EngQuit()
+  Return 0
+End Function
+
+' =============================================================================
+' the CLI
+' =============================================================================
+
 Private Sub PrintUsage()
-  Printf("verbose-basalt — native Basalt serve replacement (skeleton)\n")
-  Printf("Usage: verbose-basalt serve --config FILE\n")
+  Printf("verbose-basalt — native Basalt serve replacement\n")
+  Printf("Usage: verbose-basalt serve --config FILE [--engine BIN]\n")
   Printf("       verbose-basalt --version | --help\n")
-  Printf("\nThe serve command lands with phase P0 (see README.md / BASALT_VERBOSE_REWRITE.md).\n")
+  Printf("\nBIN defaults to bin/basalt (the engine binary, relative to the\n")
+  Printf("working directory). The config is basalt_config.json v2.\n")
 End Sub
 
 Public Function main(argc As Integer, argv() As Pointer) As Integer
@@ -15,7 +348,7 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
     PrintUsage()
     Return 1
   End If
-  Dim cmd As String = argv(1)
+  Dim cmd As Pointer = argv(1)
   If StrEq(cmd, "--version") Or StrEq(cmd, "-v") Then
     Printf("verbose-basalt 0.1.0-dev (VerBose-Lang)\n")
     Return 0
@@ -24,6 +357,41 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
     PrintUsage()
     Return 0
   End If
-  Printf("verbose-basalt: '%s' is not implemented yet (skeleton)\n", cmd)
-  Return 2
+  If Not StrEq(cmd, "serve") Then
+    Printf("verbose-basalt: unknown command '%s'\n", cmd)
+    PrintUsage()
+    Return 2
+  End If
+  ' serve --config FILE [--engine BIN]
+  Dim configPath As Pointer = 0
+  Dim engineBin As Pointer = 0
+  Dim i As Integer = 2
+  While i < argc Do
+    If StrEq(argv(i), "--config") Then
+      i = i + 1
+      If i >= argc Then
+        Printf("verbose-basalt: --config needs a file\n")
+        Return 2
+      End If
+      configPath = argv(i)
+    Else
+      If StrEq(argv(i), "--engine") Then
+        i = i + 1
+        If i >= argc Then
+          Printf("verbose-basalt: --engine needs a path\n")
+          Return 2
+        End If
+        engineBin = argv(i)
+      Else
+        Printf("verbose-basalt: unknown serve option '%s'\n", argv(i))
+        Return 2
+      End If
+    End If
+    i = i + 1
+  End While
+  If IsNull(configPath) Then
+    Printf("verbose-basalt: serve needs --config FILE\n")
+    Return 2
+  End If
+  Return ServeMain(configPath, engineBin)
 End Function

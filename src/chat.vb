@@ -721,7 +721,9 @@ Private Sub ChatCompletionsLocked(ByRef a As Arena, reqDoc As JsonDoc, reqId As 
   ' --- 5. detokenize the answer ---
   Dim reply As Pointer = ChatDetokIds(a, g_tokIds, g_tokN)
   If IsNull(reply) And (g_tokN > 0) Then
-    ChatFail(ByRef a, ByRef out, 500, "server_error", "out of memory")
+    ' a token outside the vocabulary, or the buffer gave out: the engine's
+    ' answer cannot be read (an engine/pack mismatch, not the request's fault)
+    ChatFail(ByRef a, ByRef out, 500, "server_error", "the engine's reply could not be decoded")
     Return
   End If
   If IsNull(reply) Then
