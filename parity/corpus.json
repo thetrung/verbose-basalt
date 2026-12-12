@@ -1,0 +1,92 @@
+[
+  {
+    "name": "greeting",
+    "note": "short reply, greedy, non-streaming",
+    "request": {
+      "messages": [{"role": "user", "content": "Say exactly: parity check ok"}],
+      "max_tokens": 64,
+      "temperature": 0.0
+    }
+  },
+  {
+    "name": "greeting_stream",
+    "note": "the same request, streamed (the chunk sequence is compared, not its timing)",
+    "request": {
+      "messages": [{"role": "user", "content": "Say exactly: parity check ok"}],
+      "max_tokens": 64,
+      "temperature": 0.0,
+      "stream": true
+    }
+  },
+  {
+    "name": "thinking_off",
+    "note": "the thinking switch off",
+    "request": {
+      "messages": [{"role": "user", "content": "What is 17 * 23? Answer with the number only."}],
+      "max_tokens": 256,
+      "temperature": 0.0,
+      "enable_thinking": false
+    }
+  },
+  {
+    "name": "effort_low",
+    "note": "a named reasoning level through the dialect",
+    "request": {
+      "messages": [{"role": "user", "content": "Name one capital city of Asia."}],
+      "max_tokens": 512,
+      "temperature": 0.0,
+      "reasoning_effort": "low"
+    }
+  },
+  {
+    "name": "system_prompt",
+    "note": "a system turn + the question",
+    "request": {
+      "messages": [
+        {"role": "system", "content": "You are terse. Answer in one line."},
+        {"role": "user", "content": "What colour is the sky on a clear day?"}
+      ],
+      "max_tokens": 256,
+      "temperature": 0.0
+    }
+  },
+  {
+    "name": "multi_turn",
+    "note": "history with reasoning_content and an assistant turn",
+    "request": {
+      "messages": [
+        {"role": "user", "content": "My favourite colour is teal."},
+        {"role": "assistant", "content": "Noted — teal it is."},
+        {"role": "user", "content": "What did I just tell you?"}
+      ],
+      "max_tokens": 256,
+      "temperature": 0.0
+    }
+  },
+  {
+    "name": "tool_choice",
+    "note": "a tools request the model answers with a call",
+    "request": {
+      "messages": [{"role": "user", "content": "What is the weather in Paris? Use the tool."}],
+      "tools": [
+        {"type": "function", "function": {
+          "name": "get_weather",
+          "description": "Weather in a city",
+          "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+        }}
+      ],
+      "max_tokens": 512,
+      "temperature": 0.0
+    }
+  },
+  {
+    "name": "max_tokens_clip",
+    "note": "a small cap: the finish reads length",
+    "request": {
+      "messages": [{"role": "user", "content": "Count from 1 to 30, comma separated."}],
+      "max_tokens": 16,
+      "temperature": 0.0,
+      "enable_thinking": false
+    }
+  }
+]
