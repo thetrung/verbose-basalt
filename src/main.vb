@@ -373,6 +373,12 @@ Private Function ServeChatStream(ByRef conn As HttpConn, ByRef a As Arena, doc A
     If ChatStreamFinal() >= 0 Then
       ServeWriteEvents(ByRef conn)
     End If
+  Else
+    ' a request that did not reach DONE ends its stream otherwise dark; the
+    ' rc and the engine's ERR text ride an unbuffered note
+    Dim noteBuf(320) As Byte
+    ChatNoteRc("request ended rc=", genRc, ChatStreamErr(), AddressOf(noteBuf(0)))
+    ChatLogNote(AddressOf(noteBuf(0)))
   End If
   ChatStreamDrain()
   HttpRespFinish(ByRef conn)

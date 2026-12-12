@@ -267,6 +267,35 @@ Public Function ChatStreamGuardFired() As Integer
   Return g_grFired
 End Function
 
+' An unbuffered "[server] ..." note from the serve layer (main.vb): the
+' registration fallback and the request's ending carry their reasons, so a
+' fast failure is never dark (the big1m lesson).
+Public Sub ChatLogNote(body As Pointer)
+  ChatLogLine(body)
+End Sub
+
+' The engine's last ERR line text (null when none rode this request).
+Public Function ChatStreamErr() As Pointer
+  Return g_errText
+End Function
+
+' Format "prefix<rc>:<tail>" into a caller buffer (the tail bounded).
+Public Sub ChatNoteRc(prefix As Pointer, rc As Long, tail As Pointer, buf As Pointer)
+  Dim p As Long = 0
+  p = ChatCopy(buf, p, prefix, Long(StrLen(prefix)))
+  p = ChatPutNum(buf, p, rc)
+  If Not IsNull(tail) Then
+    buf(p) = 58
+    p = p + 1
+    Dim tl As Long = Long(StrLen(tail))
+    If tl > 200 Then
+      tl = 200
+    End If
+    p = ChatCopy(buf, p, tail, tl)
+  End If
+  buf(p) = 0
+End Sub
+
 ' One log line on stdout, one write, no buffering (python's prints).
 Private Sub ChatLogLine(body As Pointer)
   Dim line(256) As Byte
@@ -2473,6 +2502,12 @@ Public Function ChatStreamRun(pumpCb As FuncPtr(arg As Pointer) As Integer, pump
   End If
   If h <= 0 Then
     g_stHandle = 0
+    ' the fallback is no longer silent: the registration's rc and the
+    ' engine's last ERR ride an unbuffered note (the big1m lesson — a fast,
+    ' dark, clean close is undebuggable from outside)
+    Dim noteBuf(320) As Byte
+    ChatNoteRc("prompt registration failed rc=", h, ChatStreamErr(), AddressOf(noteBuf(0)))
+    ChatLogNote(AddressOf(noteBuf(0)))
     Return EngGenerateExPump(g_stOpts, g_stPrompt, g_stPromptLen, AddressOf(ChatTokCb), pumpCb, pumpArg)
   End If
   g_stHandle = h

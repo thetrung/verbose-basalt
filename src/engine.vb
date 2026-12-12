@@ -417,6 +417,21 @@ Private Sub EngHandleLine(line As Pointer, len As Long)
       g_regWait = 2
     End If
     SpinLockRelease(ByRef g_regLock)
+    ' mirror the refusal to the engine log: the line is consumed below, and
+    ' a registration failure without its reason is undebuggable from outside
+    If g_logFd >= 0 Then
+      Dim reoff As Long = 0
+      While reoff < len Do
+        Dim rw As Long = write(g_logFd, PtrAdd(line, reoff), len - reoff)
+        If rw <= 0 Then
+          Break
+        End If
+        reoff = reoff + rw
+      End While
+      Dim rnlb(2) As Byte
+      rnlb(0) = 10
+      write(g_logFd, AddressOf(rnlb(0)), 1)
+    End If
     Return
   End If
   If EngLineHasPrefix(line, len, "PROMPT ") Then
