@@ -251,8 +251,8 @@ Test "chat: streaming SSE chunk sequence"
   ' the reasoning and content deltas
   Assert TFindStr(out.body, bl, "\"reasoning_content\": \"the\"") >= 0
   Assert TFindStr(out.body, bl, "\"content\": \"hello\"") >= 0
-  ' the finish chunk with the usage
-  Assert TFindStr(out.body, bl, "\"finish_reason\": \"stop\"") >= 0
+  ' the finish chunk with the usage on the chunk's top level
+  Assert TFindStr(out.body, bl, "\"finish_reason\": \"stop\"}], \"usage\": {") >= 0
   Assert TFindStr(out.body, bl, "\"completion_tokens\": 3") >= 0
   ' the terminator
   Assert TFindStr(out.body, bl, "data: [DONE]") >= 0
@@ -273,7 +273,7 @@ Test "chat: streaming with include_usage ends in the usage-only chunk"
   Dim bl As Long = out.bodyLen
   ' the finish chunk carries usage: null; the usage-only chunk follows
   Assert TFindStr(out.body, bl, "\"finish_reason\": \"stop\"}]") >= 0
-  Assert TFindStr(out.body, bl, "\"usage\": null") >= 0
+  Assert TFindStr(out.body, bl, "], \"usage\": null") >= 0
   Assert TFindStr(out.body, bl, "\"choices\": [], \"usage\": {") >= 0
   Assert TFindStr(out.body, bl, "data: [DONE]") >= 0
   ArenaDestroy(ByRef a)

@@ -1603,14 +1603,16 @@ Private Function ChatFinishPayload(finishWord As Pointer, promptTokens As Long, 
   pos = ChatCopy(s, pos, g_model, Long(StrLen(g_model)))
   pos = ChatPutStr(s, pos, "\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"")
   pos = ChatEscPos(s, pos, finishWord, StrLen(finishWord))
-  pos = ChatPutStr(s, pos, "\"")
+  ' The choice closes here: openai.py puts the usage on the chunk's top
+  ' level (null when include_usage rides its own chunk), not inside it
+  pos = ChatPutStr(s, pos, "\"}]")
   If g_stIncludeUsage = 1 Then
     pos = ChatPutStr(s, pos, ", \"usage\": null")
   Else
     pos = ChatPutStr(s, pos, ", \"usage\": ")
     pos = ChatCopy(s, pos, usageJson, Long(StrLen(usageJson)))
   End If
-  pos = ChatPutStr(s, pos, "}]}\n\n")
+  pos = ChatPutStr(s, pos, "}\n\n")
   Dim p As Pointer = Malloc(pos + 1)
   If IsNull(p) Then
     outLen = 0

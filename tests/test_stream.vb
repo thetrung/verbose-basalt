@@ -611,8 +611,9 @@ Test "stream: pipeline — the SSE payloads end to end"
   ' the deltas
   Assert TFindStr(sse, sl, "\"reasoning_content\": \"the\"") >= 0
   Assert TFindStr(sse, sl, "\"content\": \"hello\"") >= 0
-  ' the finish chunk with the usage, then the terminator
-  Assert TFindStr(sse, sl, "\"finish_reason\": \"stop\"") >= 0
+  ' the finish chunk: the usage on the chunk's top level
+  ' (openai.py's shape), then the terminator
+  Assert TFindStr(sse, sl, "\"finish_reason\": \"stop\"}], \"usage\": {") >= 0
   Assert TFindStr(sse, sl, "\"completion_tokens\": 3") >= 0
   Assert TFindStr(sse, sl, "data: [DONE]") >= 0
   ' every payload is a framed data event, and every chunk parses
@@ -654,7 +655,7 @@ Test "stream: pipeline — include_usage ends in the usage-only chunk"
   Dim sl3 As Long = Long(StrLen(sse))
   Assert TFindStr(sse, sl3, "\"content\": \"hello\"") >= 0
   ' the finish chunk carries no usage; the usage-only chunk does
-  Assert TFindStr(sse, sl3, "\"finish_reason\": \"stop\", \"usage\": null") >= 0
+  Assert TFindStr(sse, sl3, "\"finish_reason\": \"stop\"}], \"usage\": null") >= 0
   Assert TFindStr(sse, sl3, "\"choices\": [], \"usage\": {\"prompt_tokens\":") >= 0
   Free(sse)
   ArenaDestroy(ByRef a)
