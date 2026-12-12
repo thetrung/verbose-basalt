@@ -5,5 +5,5 @@ Include "engine.vb"
 Include "../../verbose-lang/tests/harness.vb"
 
 Test "skeleton: BASALT_SERVE_VERSION tracks the landed phase"
-  Assert BASALT_SERVE_VERSION = Long(4), "P0.5 M2a (the full GENT wire) landed"
+  Assert BASALT_SERVE_VERSION = Long(5), "guards M2 (held prompts: PROMPT / GEN #handle / PFREE) landed"
 End Test

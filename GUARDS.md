@@ -101,21 +101,64 @@ missing is the guard state, the clean-point APIs, the config knobs, and
     the closed thinking with "length" — the client's agent loop sees a
     fast, honest end instead of a 17-minute spiral. M3 makes it continue.
 
-- **M2 — BPE encode (TkEncode).** The continuation needs the ids path:
-  `GEN <max_new> reply=<n> <ids csv>` with the prompt's ids + the reply's
-  ids + the written extra. verbose-basalt deliberately has no encoder
-  (the engine tokenizes GENT text); the ids path needs one: vocab.json +
-  merges.txt (already in the pack, already loaded for detok), qwen4's
-  pre-tokenizer, special tag text -> control ids, cut-aware segment
-  encoding (tokenization restarts at every cut). Golden fixtures: encode
-  the parity corpus with the Python tokenizer, compare id-for-id.
+- **M2 — REVISED: the held-prompt handle protocol (no BPE port) — LANDED.** The
+  original plan (server-side TkEncode for the GEN-ids continuation) is
+  superseded: the engine already carries the exact mechanism, and its own
+  comment cites this use case ("the held prompt of a pass after a
+  thinking budget holds the reply before the pass" — request_parse.cpp).
+  The protocol (engine source: src/program/serve/protocol.cpp,
+  prompt_handles.cpp, request_parse.cpp):
+    - `PROMPT <nbytes> [plain=a:b,...][cut=c,...]\n<text>` — the engine
+      tokenizes and HOLDS the prompt: answers `PROMPT <handle> <n>`, runs
+      nothing. (`PROMPTI <ids csv>` registers ids directly.)
+    - `GEN <max_new>[ k=v...] #<handle>` — the held prompt as the request.
+    - `GEN <max_new>[ k=v...] #<handle>+<id,id,...>` — held prompt plus
+      the ids the request adds after it; what follows the held prompt IS
+      the reply so far, and reply=N defaults to the held prompt's size —
+      python's reply_at=base_len for free. gprompt=N scopes the grammar
+      the same way python's GPROMPT_KEY does.
+    - `PFREE <handle>` — frees the held prompt. Handles persist across
+      uses (multi-pass accumulates the `+ids`), capped at 64+4*slots
+      (oldest evicted), so a request that never frees leaks one.
+  What lands in M2: engine.vb's EngRegisterPrompt (the PROMPT line + the
+  answer wait), EngGenerateIds (the GEN #handle+csv line with reply/
+  gprompt keys), EngFreePrompt (PFREE); mock_engine.vb grows the same
+  three (registration answers `PROMPT <h> <n>`, `#h+ids` continuation,
+  PFREE) so the pass loop is testable without a GPU; engine tests.
+  The wrap-up fixture (M3 needs the budget wrap's ids): computed once
+  from the real pack with the python tokenizer (tools/tokenizer.py +
+  serve/engine/modelfile.tokenizer_files, recipe in tests/test_guards.vb
+  comments): for Qwen4-35B-A3B-NVFP4 the close tag `</think>` is the
+  single id 248069, and the wrap-up sentence "\n\nI have thought about
+  this long enough; time to give my answer." encodes to
+  [271, 40, 599, 3272, 883, 411, 1248, 3213, 26, 854, 310, 2873, 821,
+  4087, 13] (round-trip verified). The ids are pack-bound: the runtime
+  appends the resolved TkControlId(THINK_CLOSE) and drops the fixture
+  sentence ids when it does not match the close id the loaded pack
+  resolves (a bare close then, python's looped-wrap shape).
+  A full TkEncode stays parked: nothing in the guard work needs it, and
+  the handle protocol removes its only caller.
 
-- **M3 — the wrap continuation.** engine.vb: the GEN ids line + `reply=`
-  (and `gprompt=`) keys. chat.vb/main.vb: the pass loop — after a fire or
-  a budget wrap, feed the extra text through the parser (events to the
-  client), extend the prompt, re-run until a pass ends without a wrap.
-  `reasoning_wrap_up` for the budget case; room checks
-  (`wrap_up_fits`, WRAP_SOFT_MAX) and the soft-stop pacing.
+- **M3 — the wrap continuation (pass loop).** chat.vb/main.vb: the pass
+  loop — pass 1 becomes PROMPT + GEN #handle (instead of GENT: the text
+  prompt tokenizes once at registration, the handle serves every pass);
+  on a fire with room left (max_new - n - len(extra) >= 1, python's
+  check): STOP, drain, capture the pass's seg ids (the ring's ids — the
+  engine's own picks, no re-encode), build the extra ids (looped/asked:
+  the close id alone; budget: the fixture sentence ids + close id), feed
+  the extra TEXT through the parser (the client sees the wrap as the
+  thinking's tail, python's events), then GEN #handle + the cumulative
+  seg+extra ids as the next pass — the engine continues the reply from
+  the held prompt (reply=N default) and the model ANSWERS or CALLS
+  instead of the stream ending. No room: the M1 circuit close (finish
+  "length"). PFREE at the request's end. Multi-pass: the loop repeats
+  (the handle persists; the +ids accumulate like python's prompt + seg
+  + extra). Divergences (accepted, documented): seg may carry up to one
+  pump tick's ids past python's break point (the drain batches; python
+  breaks per token) — they are real engine picks, continuation-safe;
+  the clip/room settle for an unset max_tokens follows the PROMPT
+  answer's n (pass 1 computes the room itself; the engine's PT settle
+  stays as it is).
 
 - **M4 — budget, answer room, reopen, phases.**
   - **M4a — budget enforcement LANDED (interim).** chat.vb resolves each

@@ -29,7 +29,8 @@ Include "threads.vb"   ' ThreadSpawn/ThreadJoin — no more per-repo pthread FFI
 ' 2 = P0.2 M2 (crash detection, restart policy, silence watchdog),
 ' 3 = P0.3 (config parsing, engine argv, --list-flags validation),
 ' 4 = P0.5 M2 (EngGenerateEx: sampling words, clip, plain/cut byte spans).
-Public Static BASALT_SERVE_VERSION As Long = 4
+' 5 = guards M2 (held prompts: EngRegisterPrompt/EngGenerateIds/EngFreePrompt).
+Public Static BASALT_SERVE_VERSION As Long = 5
 
 ' Extra libc FFI (real symbols; duplicate Declare across units is legal).
 Declare Function read(fd As Integer, buf As Pointer, count As Long) As Long
@@ -79,6 +80,14 @@ Public Static ENG_GEN_DONE As Integer = 0      ' DONE received
 Public Static ENG_GEN_FAILED As Integer = 1    ' ERR received
 Public Static ENG_GEN_EOF As Integer = 2       ' engine died mid-request
 
+' --- M2: held-prompt registration (PROMPT / GEN #handle / PFREE). The
+' registration answers have their own range, far from both above. ---
+Public Static ENG_PROMPT_NOT_READY As Integer = -201
+Public Static ENG_PROMPT_TIMEOUT As Integer = -202
+Public Static ENG_PROMPT_FAILED As Integer = -203
+Public Static ENG_PROMPT_OOM As Integer = -204
+Public Static ENG_PROMPT_BUSY As Integer = -206
+
 ' =============================================================================
 ' State (single engine slot)
 ' =============================================================================
@@ -108,6 +117,15 @@ Private Static g_reqActive As Integer = 0
 Private Static g_reqDone As Integer = 0
 Private Static g_reqRc As Integer = 0
 Private Static g_reqCb As FuncPtr(kind As Integer, data As Pointer, dataLen As Long) As Integer
+
+' --- M2: held-prompt registration state ("PROMPT <handle> <n>" answers it;
+' EngRegisterPrompt polls g_regWait while the engine tokenizes). ---
+Private Static g_regLock As SpinLock
+Private Static g_regWait As Integer = 0        ' 0 idle, 1 waiting, 2 answered
+Private Static g_regHandle As Long = -1
+Private Static g_regN As Long = 0
+Private Static g_regErr As Integer = 0         ' a "PROMPT ERR ..." line came
+Private Static ENG_REG_TIMEOUT_MS As Long = 300000 ' a 1M-token prompt tokenizes in ~3 min
 
 ' INFO fact table (latest value per key; strings are heap-copied).
 Private Static g_infoKey(64) As Pointer
@@ -388,6 +406,39 @@ Private Sub EngHandleLine(line As Pointer, len As Long)
     Return
   End If
   If EngLineHasPrefix(line, len, "REUSED") Then
+    Return
+  End If
+  ' --- M2: the registration answer ("PROMPT <handle> <n>"), polled by
+  ' EngRegisterPrompt; an error line fails the registration ---
+  If EngLineHasPrefix(line, len, "PROMPT ERR") Then
+    SpinLockAcquire(ByRef g_regLock)
+    If g_regWait = 1 Then
+      g_regErr = 1
+      g_regWait = 2
+    End If
+    SpinLockRelease(ByRef g_regLock)
+    Return
+  End If
+  If EngLineHasPrefix(line, len, "PROMPT ") Then
+    SpinLockAcquire(ByRef g_regLock)
+    If g_regWait = 1 Then
+      Dim q As Long = 7
+      While q < len Do
+        Dim cq As Integer = Long(line(q)) And 255
+        If (cq >= 48) And (cq <= 57) Then
+          q = q + 1
+        Else
+          Break
+        End If
+      End While
+      g_regHandle = EngParseNum(PtrAdd(line, 7))
+      While (q < len) And ((Long(line(q)) And 255) = 32) Do
+        q = q + 1
+      End While
+      g_regN = EngParseNum(PtrAdd(line, q))
+      g_regWait = 2
+    End If
+    SpinLockRelease(ByRef g_regLock)
     Return
   End If
   ' --- request reply lines ---
@@ -1162,6 +1213,20 @@ Public Structure EngGenOpts
   Dim cutCount As Integer
 End Structure
 
+' M2: one request on a held-prompt handle — "GEN <max_new>[ k=v...][ gprompt=N]
+' #<handle>[+id,id,...]". The engine rebuilds the held prompt's ids; what
+' follows the handle is the reply so far (reply=N defaults to the held
+' prompt's size — request_parse.cpp), so a continuation pass carries the
+' tokens the engine picked (seg) plus the close/wrap-up the server wrote.
+Public Structure EngIdOpts
+  Dim maxNew As Long             ' the answer cap of this pass
+  Dim samplingWords As Pointer   ' " k=v ..." (leading space) or 0/empty
+  Dim handle As Long             ' the held prompt's handle
+  Dim moreIds As Pointer         ' Long[] appended after the held prompt (0 when moreN = 0)
+  Dim moreN As Long
+  Dim gprompt As Long            ' grammar scope: <= 0 none, else the first N ids are the prompt
+End Structure
+
 ' The decimal digit count of a non-negative Long (0 counts as one digit).
 Private Function EngNumLen(v As Long) As Integer
   If v <= 0 Then
@@ -1360,7 +1425,13 @@ Private Function EngRunEx(opts As EngGenOpts, prompt As Pointer, promptLen As Lo
   SpinLockRelease(ByRef g_wlock)
   Free(msg)
 
-  ' Wait for the request to end, pumping every tick when a pump was given.
+  Return EngWaitDone(pumpCb, pumpArg)
+End Function
+
+' Wait for the active request to end (DONE/ERR/engine-EOF), ticking the
+' pump every PUMP_TICK_US when one was given. Shared by EngRunEx and
+' EngGenerateIds (M2).
+Private Function EngWaitDone(pumpCb As FuncPtr(arg As Pointer) As Integer, pumpArg As Pointer) As Integer
   Dim ticks As Long = 0
   Dim tickUs As Long = PUMP_TICK_US
   If tickUs < 1000 Then
@@ -1424,6 +1495,297 @@ Public Function EngGenerate(maxNew As Long, prompt As Pointer, promptLen As Long
   opts.cuts = 0
   opts.cutCount = 0
   Return EngGenerateEx(opts, prompt, promptLen, cb)
+End Function
+
+' =============================================================================
+' M2: held prompts — PROMPT registration, GEN #handle continuations, PFREE
+' (engine side: protocol.cpp take_text, prompt_handles.cpp, request_parse.cpp)
+' =============================================================================
+
+' The plain=/cut= span words at msg[pos] (EngRunEx's GENT spans, shared by
+' the PROMPT line); pos advances past them.
+Private Sub EngPutSpans(msg As Pointer, ByRef pos As Long, opts As EngGenOpts)
+  If opts.plainCount > 0 Then
+    msg(pos) = 32
+    msg(pos + 1) = 112
+    msg(pos + 2) = 108
+    msg(pos + 3) = 97
+    msg(pos + 4) = 105
+    msg(pos + 5) = 110
+    msg(pos + 6) = 61
+    pos = pos + 7
+    Dim pi As Integer = 0
+    While pi < opts.plainCount Do
+      If pi > 0 Then
+        msg(pos) = 44
+        pos = pos + 1
+      End If
+      Dim sp As Long = EngPutNum(PtrAdd(msg, pos), 0, Long(EngIntAt(opts.plainStarts, pi)))
+      pos = pos + sp
+      msg(pos) = 58
+      pos = pos + 1
+      Dim ep As Long = EngPutNum(PtrAdd(msg, pos), 0, Long(EngIntAt(opts.plainEnds, pi)))
+      pos = pos + ep
+      pi = pi + 1
+    End While
+  End If
+  If opts.cutCount > 0 Then
+    msg(pos) = 32
+    msg(pos + 1) = 99
+    msg(pos + 2) = 117
+    msg(pos + 3) = 116
+    msg(pos + 4) = 61
+    pos = pos + 5
+    Dim cj As Integer = 0
+    While cj < opts.cutCount Do
+      If cj > 0 Then
+        msg(pos) = 44
+        pos = pos + 1
+      End If
+      Dim cp As Long = EngPutNum(PtrAdd(msg, pos), 0, Long(EngIntAt(opts.cuts, cj)))
+      pos = pos + cp
+      cj = cj + 1
+    End While
+  End If
+End Sub
+
+' Register the text prompt as a held handle: "PROMPT <nbytes>[ plain=...][
+' cut=...]\n<text>"; the engine tokenizes and holds it, answering
+' "PROMPT <handle> <n>" (n = the prompt's token count). Nothing generates.
+' The handle drives the GEN #handle continuations until EngFreePrompt.
+' opts supplies only the plain/cut spans (as EngGenerateEx does). The wait
+' covers a full-context tokenize (ENG_REG_TIMEOUT_MS). Returns the handle,
+' or an ENG_PROMPT_* negative.
+Public Function EngRegisterPrompt(opts As EngGenOpts, prompt As Pointer, promptLen As Long, ByRef n As Long) As Long
+  n = 0
+  SpinLockAcquire(ByRef g_lock)
+  If g_ready = 0 Then
+    SpinLockRelease(ByRef g_lock)
+    Return ENG_PROMPT_NOT_READY
+  End If
+  If g_reqActive <> 0 Then
+    SpinLockRelease(ByRef g_lock)
+    Return ENG_PROMPT_BUSY
+  End If
+  SpinLockRelease(ByRef g_lock)
+  ' the line: "PROMPT <nbytes>[ spans]\n" + the text
+  Dim spanLen As Long = EngSpanWordsLen(opts)
+  Dim headLen As Long = 7 + Long(EngNumLen(promptLen)) + spanLen + 1
+  Dim numBuf(24) As Byte
+  Dim lenPos As Long = EngPutNum(AddressOf(numBuf(0)), 0, promptLen)
+  Dim msg As Pointer = Malloc(headLen + promptLen + 1)
+  If IsNull(msg) Then
+    Return ENG_PROMPT_OOM
+  End If
+  Dim pos As Long = 0
+  msg(pos) = 80
+  msg(pos + 1) = 82
+  msg(pos + 2) = 79
+  msg(pos + 3) = 77
+  msg(pos + 4) = 80
+  msg(pos + 5) = 84
+  msg(pos + 6) = 32
+  pos = 7
+  EngCopyBytes(PtrAdd(msg, pos), AddressOf(numBuf(0)), lenPos)
+  pos = pos + lenPos
+  EngPutSpans(msg, ByRef pos, opts)
+  msg(pos) = 10
+  pos = pos + 1
+  If promptLen > 0 Then
+    EngCopyBytes(PtrAdd(msg, pos), prompt, promptLen)
+  End If
+  ' arm the wait BEFORE the line goes out (the answer cannot precede it)
+  SpinLockAcquire(ByRef g_regLock)
+  g_regWait = 1
+  g_regHandle = -1
+  g_regN = 0
+  g_regErr = 0
+  SpinLockRelease(ByRef g_regLock)
+  SpinLockAcquire(ByRef g_wlock)
+  Dim off As Long = 0
+  While off < headLen + promptLen Do
+    Dim w As Long = write(g_toEngW, PtrAdd(msg, off), headLen + promptLen - off)
+    If w <= 0 Then
+      Break
+    End If
+    off = off + w
+  End While
+  SpinLockRelease(ByRef g_wlock)
+  ' poll for the answer
+  Dim t0 As Long = EngNowMs()
+  Dim rc As Long = ENG_PROMPT_TIMEOUT
+  Dim st As Integer = 0
+  While True Do
+    SpinLockAcquire(ByRef g_regLock)
+    st = g_regWait
+    If st = 2 Then
+      If g_regErr = 1 Then
+        rc = ENG_PROMPT_FAILED
+      Else
+        rc = g_regHandle
+        n = g_regN
+      End If
+    End If
+    SpinLockRelease(ByRef g_regLock)
+    If st <> 1 Then
+      Break
+    End If
+    If (EngNowMs() - t0) > ENG_REG_TIMEOUT_MS Then
+      Break
+    End If
+    usleep(2000)
+  End While
+  ' a timeout disarms the wait; the reader then mirrors a late answer to
+  ' the engine log instead of parking on it
+  If st = 1 Then
+    SpinLockAcquire(ByRef g_regLock)
+    g_regWait = 0
+    SpinLockRelease(ByRef g_regLock)
+  End If
+  Free(msg)
+  Return rc
+End Function
+
+' One request on a held handle (EngIdOpts): "GEN <max_new>[ k=v...][
+' gprompt=N] #<handle>[+id,id,...]\n". The engine rebuilds the held prompt
+' and takes what follows as the reply so far. Same request lifecycle,
+' callback and pump as EngGenerateEx; same ENG_GEN_* return codes.
+Public Function EngGenerateIds(opts As EngIdOpts, cb As FuncPtr(kind As Integer, data As Pointer, dataLen As Long) As Integer, pumpCb As FuncPtr(arg As Pointer) As Integer, pumpArg As Pointer) As Integer
+  SpinLockAcquire(ByRef g_lock)
+  If g_ready = 0 Then
+    SpinLockRelease(ByRef g_lock)
+    Return ENG_GEN_NOT_READY
+  End If
+  If g_reqActive <> 0 Then
+    SpinLockRelease(ByRef g_lock)
+    Return ENG_GEN_BUSY
+  End If
+  g_reqActive = 1
+  g_reqDone = 0
+  g_reqRc = ENG_GEN_EOF
+  g_reqCb = cb
+  SpinLockRelease(ByRef g_lock)
+  ' assemble the line
+  Dim samLen As Long = 0
+  If Not IsNull(opts.samplingWords) Then
+    samLen = strlen(opts.samplingWords)
+  End If
+  Dim gpLen As Long = 0
+  If opts.gprompt > 0 Then
+    gpLen = 9 + Long(EngNumLen(opts.gprompt))
+  End If
+  Dim csvLen As Long = 0
+  If opts.moreN > 0 Then
+    csvLen = 1 + opts.moreN * Long(21)
+  End If
+  Dim headLen As Long = 4 + Long(EngNumLen(opts.maxNew)) + samLen + gpLen + 2 + Long(EngNumLen(opts.handle)) + csvLen + 1
+  Dim numBuf(24) As Byte
+  Dim msg As Pointer = Malloc(headLen + 1)
+  If IsNull(msg) Then
+    SpinLockAcquire(ByRef g_lock)
+    g_reqActive = 0
+    g_reqCb = 0
+    SpinLockRelease(ByRef g_lock)
+    Return ENG_PROMPT_OOM
+  End If
+  Dim pos As Long = 0
+  msg(pos) = 71
+  msg(pos + 1) = 69
+  msg(pos + 2) = 78
+  msg(pos + 3) = 32
+  pos = 4
+  Dim np As Long = EngPutNum(AddressOf(numBuf(0)), 0, opts.maxNew)
+  EngCopyBytes(PtrAdd(msg, pos), AddressOf(numBuf(0)), np)
+  pos = pos + np
+  If samLen > 0 Then
+    EngCopyBytes(PtrAdd(msg, pos), opts.samplingWords, samLen)
+    pos = pos + samLen
+  End If
+  If gpLen > 0 Then
+    msg(pos) = 32
+    msg(pos + 1) = 103
+    msg(pos + 2) = 112
+    msg(pos + 3) = 114
+    msg(pos + 4) = 111
+    msg(pos + 5) = 109
+    msg(pos + 6) = 112
+    msg(pos + 7) = 116
+    msg(pos + 8) = 61
+    pos = pos + 9
+    np = EngPutNum(AddressOf(numBuf(0)), 0, opts.gprompt)
+    EngCopyBytes(PtrAdd(msg, pos), AddressOf(numBuf(0)), np)
+    pos = pos + np
+  End If
+  msg(pos) = 32
+  msg(pos + 1) = 35
+  pos = pos + 2
+  np = EngPutNum(AddressOf(numBuf(0)), 0, opts.handle)
+  EngCopyBytes(PtrAdd(msg, pos), AddressOf(numBuf(0)), np)
+  pos = pos + np
+  If opts.moreN > 0 Then
+    msg(pos) = 43
+    pos = pos + 1
+    Dim mi As Long = 0
+    While mi < opts.moreN Do
+      If mi > 0 Then
+        msg(pos) = 44
+        pos = pos + 1
+      End If
+      np = EngPutNum(AddressOf(numBuf(0)), 0, PtrRead(PtrAdd(opts.moreIds, mi * 8), Long))
+      EngCopyBytes(PtrAdd(msg, pos), AddressOf(numBuf(0)), np)
+      pos = pos + np
+      mi = mi + 1
+    End While
+  End If
+  msg(pos) = 10
+  pos = pos + 1
+  SpinLockAcquire(ByRef g_wlock)
+  Dim off As Long = 0
+  While off < pos Do
+    Dim w As Long = write(g_toEngW, PtrAdd(msg, off), pos - off)
+    If w <= 0 Then
+      Break
+    End If
+    off = off + w
+  End While
+  SpinLockRelease(ByRef g_wlock)
+  Free(msg)
+  Return EngWaitDone(pumpCb, pumpArg)
+End Function
+
+' Free a held prompt ("PFREE <handle>"): the engine forgets it. A request
+' that never frees leaks one (the engine evicts past its cap). Fire and
+' forget — the engine answers nothing. 0 sent, -1 no engine.
+Public Function EngFreePrompt(handle As Long) As Integer
+  If handle <= 0 Then
+    Return 0
+  End If
+  SpinLockAcquire(ByRef g_lock)
+  Dim we As Integer = g_toEngW
+  SpinLockRelease(ByRef g_lock)
+  If we < 0 Then
+    Return -1
+  End If
+  Dim buf(64) As Byte
+  buf(0) = 80
+  buf(1) = 70
+  buf(2) = 82
+  buf(3) = 69
+  buf(4) = 69
+  buf(5) = 32
+  Dim np As Long = EngPutNum(AddressOf(buf(0)), 6, handle)
+  buf(np) = 10
+  SpinLockAcquire(ByRef g_wlock)
+  Dim off As Long = 0
+  While off <= np Do
+    Dim w As Long = write(g_toEngW, PtrAdd(AddressOf(buf(0)), off), np + 1 - off)
+    If w <= 0 Then
+      Break
+    End If
+    off = off + w
+  End While
+  SpinLockRelease(ByRef g_wlock)
+  Return 0
 End Function
 
 ' =============================================================================

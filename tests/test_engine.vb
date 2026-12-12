@@ -333,3 +333,58 @@ Test "engine: M2 silence watchdog kills a hung engine"
   ' Restore defaults so later suites stay hermetic.
   EngSetSilenceTimeoutMs(300000)
 End Test
+Test "engine: M2 held prompts — register, generate, continue, free"
+  TCleanup()
+  Assert TStartMock(5000) = ENG_OK
+  If Not IsNull(g_errLine) Then
+    Free(g_errLine)
+    g_errLine = 0
+  End If
+  ' the registration: the mock holds the text and answers the pseudo token
+  ' count (its body bytes — the mock does not tokenize)
+  Dim prompt As Pointer = "MOCKTOK 20,6,21 MOCKTOK2 17,17"
+  Dim plen As Long = 0
+  While prompt(plen) <> 0 Do
+    plen = plen + 1
+  End While
+  Dim n As Long = 0
+  Dim ropts As EngGenOpts
+  ropts.maxNew = 0
+  ropts.samplingWords = 0
+  ropts.clip = 0
+  ropts.plainStarts = 0
+  ropts.plainEnds = 0
+  ropts.plainCount = 0
+  ropts.cuts = 0
+  ropts.cutCount = 0
+  Dim h As Long = EngRegisterPrompt(ropts, prompt, plen, ByRef n)
+  Assert h > 0
+  Assert n = plen
+  ' pass 1: GEN #handle — the MOCKTOK script (3 tokens)
+  TResetEvents()
+  Dim io As EngIdOpts
+  io.maxNew = 10
+  io.samplingWords = 0
+  io.handle = h
+  io.moreIds = 0
+  io.moreN = 0
+  io.gprompt = 0
+  Assert EngGenerateIds(io, AddressOf(TCallback), 0, 0) = ENG_GEN_DONE
+  Assert g_tokCount = 3
+  ' the continuation: GEN #handle+ids — the MOCKTOK2 script (2 tokens)
+  Dim seg(2) As Long
+  seg(0) = 17
+  seg(1) = 17
+  io.moreIds = AddressOf(seg(0))
+  io.moreN = 2
+  TResetEvents()
+  Assert EngGenerateIds(io, AddressOf(TCallback), 0, 0) = ENG_GEN_DONE
+  Assert g_tokCount = 2
+  ' free: PFREE makes the handle gone; the next GEN fails on the ERR line
+  Assert EngFreePrompt(h) = 0
+  TResetEvents()
+  Assert EngGenerateIds(io, AddressOf(TCallback), 0, 0) = ENG_GEN_FAILED
+  Assert Not IsNull(g_errLine)
+  Assert Not IsNull(strstr(g_errLine, "held prompt is gone"))
+  Assert EngQuit() = 0
+End Test

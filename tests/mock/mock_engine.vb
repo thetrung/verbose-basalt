@@ -47,6 +47,22 @@ Private Static g_promptLen As Long = 0
 Private Static g_scriptIds(64) As Long
 Private Static g_scriptN As Integer = 0
 
+' --- M2: the held prompt (single slot: a test registers one prompt per
+' run). PROMPT registers the text and answers "PROMPT <handle> <n>"; GEN
+' #<handle>[+ids] continues the reply from the held ids; PFREE forgets it.
+' The mock does not tokenize: the pseudo prompt-token count n is the body
+' byte count (the GENT branch's DONE line already fakes it the same way).
+' A "MOCKTOK2 i,i,i" marker in the held prompt scripts a CONTINUATION
+' pass (GEN #h+ids): pass 1 reads MOCKTOK, the continuation reads MOCKTOK2.
+Private Static g_heldText(65536) As Byte
+Private Static g_heldLen As Long = 0
+Private Static g_heldN As Long = 0
+Private Static g_heldHandle As Long = 0
+Private Static g_heldActive As Integer = 0
+Private Static g_nextHandle As Long = 100
+Private Static g_moreIds(4096) As Long
+Private Static g_moreN As Integer = 0
+
 ' The max_new above which a GENT answers ERR context_overflow (1000 by
 ' default; MOCK_OVERFLOW_ABOVE raises it for the unset-max_tokens tests,
 ' whose cap is the context room itself).
@@ -457,6 +473,91 @@ Private Function MockStrPrefix(s As Pointer, prefix As Pointer) As Boolean
   Return True
 End Function
 
+' M2: skip spaces at line[pos], parse digits, advance pos past them.
+' The value, or -1 when no digit stands there.
+Private Function MockNumAt(line As Pointer, ByRef pos As Long) As Long
+  While line(pos) = 32 Do
+    pos = pos + 1
+  End While
+  Dim v As Long = -1
+  While (line(pos) >= 48) And (line(pos) <= 57) Do
+    If v < 0 Then
+      v = 0
+    End If
+    v = v * 10 + Long(line(pos) - 48)
+    pos = pos + 1
+  End While
+  Return v
+End Function
+
+' M2: scan the held prompt for a marker and fill the script arrays from
+' its id list (MockScanScript's parser, over the held text). cont 1 reads
+' "MOCKTOK2 " (the continuation pass), falling back to "MOCKTOK "; cont 0
+' reads "MOCKTOK " only. The arrays the decode loop reads are always
+' g_scriptIds/g_scriptN.
+Private Sub MockScanHeld(cont As Integer)
+  g_scriptN = 0
+  Dim needle As Pointer = "MOCKTOK "
+  If cont = 1 Then
+    needle = "MOCKTOK2 "
+  End If
+  Dim nlen As Long = 0
+  While needle(nlen) <> 0 Do
+    nlen = nlen + 1
+  End While
+  Dim i As Long = 0
+  Dim at As Long = -1
+  While (i + nlen) <= g_heldLen Do
+    Dim hit As Integer = 1
+    Dim j As Long = 0
+    While j < nlen Do
+      If g_heldText(i + j) <> needle(j) Then
+        hit = 0
+        Break
+      End If
+      j = j + 1
+    End While
+    If hit = 1 Then
+      at = i + nlen
+      Break
+    End If
+    i = i + 1
+  End While
+  If cont = 1 Then
+    If at < 0 Then
+      MockScanHeld(0)
+      Return
+    End If
+  End If
+  If at < 0 Then
+    Return
+  End If
+  i = at
+  While (i < g_heldLen) And (g_scriptN < 64) Do
+    Dim v As Long = -1
+    While i < g_heldLen Do
+      Dim c As Integer = Long(g_heldText(i)) And 255
+      If (c < 48) Or (c > 57) Then
+        Break
+      End If
+      If v < 0 Then
+        v = 0
+      End If
+      v = v * 10 + Long(c - 48)
+      i = i + 1
+    End While
+    If v >= 0 Then
+      g_scriptIds(g_scriptN) = v
+      g_scriptN = g_scriptN + 1
+    End If
+    If (i < g_heldLen) And (g_heldText(i) = 44) Then
+      i = i + 1
+    Else
+      Break
+    End If
+  End While
+End Sub
+
 ' Byte-compare two NUL-terminated strings.
 Private Function MockStrEq(a As Pointer, b As Pointer) As Boolean
   Dim i As Long = 0
@@ -710,6 +811,192 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
           dpos = MockPutStr(AddressOf(out(0)), dpos, " 0 0 stop")
           out(dpos) = 10
           MockFlush(AddressOf(out(0)), dpos + 1)
+        End If
+      Else
+        If (line(0) = 80) And (line(1) = 82) And (line(2) = 79) And (line(3) = 77) And (line(4) = 80) And (line(5) = 84) And (line(6) = 32) Then
+          ' PROMPT <nbytes>[ plain=...][ cut=...]: register the held prompt
+          ' (M2). The mock does not tokenize: the pseudo token count is the
+          ' body byte count. The answer: "PROMPT <handle> <n>".
+          Dim posP As Long = 7
+          Dim nbytesP As Long = MockNumAt(AddressOf(line(0)), ByRef posP)
+          If nbytesP < 0 Then
+            nbytesP = 0
+          End If
+          Dim origP As Long = nbytesP
+          If nbytesP > 65536 Then
+            nbytesP = 65536
+          End If
+          MockReadExact(0, AddressOf(g_heldText(0)), nbytesP)
+          Dim drainP As Long = origP - nbytesP
+          Dim drainPBuf(4096) As Byte
+          While drainP > 0 Do
+            Dim dpc As Long = drainP
+            If dpc > 4096 Then
+              dpc = 4096
+            End If
+            Dim drp As Long = read(0, AddressOf(drainPBuf(0)), dpc)
+            If drp <= 0 Then
+              Break
+            End If
+            drainP = drainP - drp
+          End While
+          g_heldLen = nbytesP
+          g_heldN = nbytesP
+          g_heldHandle = g_nextHandle
+          g_nextHandle = g_nextHandle + 1
+          g_heldActive = 1
+          Dim epp As Long = 0
+          epp = MockPutStr(AddressOf(out(0)), epp, "PROMPT ")
+          epp = MockPutNum(AddressOf(out(0)), epp, g_heldHandle)
+          epp = MockPutStr(AddressOf(out(0)), epp, " ")
+          epp = MockPutNum(AddressOf(out(0)), epp, g_heldN)
+          out(epp) = 10
+          MockFlush(AddressOf(out(0)), epp + 1)
+        Else
+          If (line(0) = 71) And (line(1) = 69) And (line(2) = 78) And (line(3) = 32) Then
+            ' GEN-id (M2): "GEN <max_new>[ k=v...][ gprompt=N] #<handle>[+id,id,...]"
+            ' — the held prompt plus the ids this request adds after it; what
+            ' follows the held prompt is the reply so far.
+            Dim posG As Long = 4
+            Dim maxNewG As Long = MockNumAt(AddressOf(line(0)), ByRef posG)
+            If maxNewG < 0 Then
+              maxNewG = 0
+            End If
+            g_moreN = 0
+            Dim handleG As Long = -1
+            While posG < ll Do
+              While line(posG) = 32 Do
+                posG = posG + 1
+              End While
+              If posG >= ll Then
+                Break
+              End If
+              If line(posG) = 35 Then
+                posG = posG + 1
+                handleG = MockNumAt(AddressOf(line(0)), ByRef posG)
+                If line(posG) = 43 Then
+                  posG = posG + 1
+                  While posG < ll Do
+                    Dim vg As Long = MockNumAt(AddressOf(line(0)), ByRef posG)
+                    If vg < 0 Then
+                      Break
+                    End If
+                    If g_moreN < 4096 Then
+                      g_moreIds(g_moreN) = vg
+                      g_moreN = g_moreN + 1
+                    End If
+                    If line(posG) = 44 Then
+                      posG = posG + 1
+                    Else
+                      Break
+                    End If
+                  End While
+                End If
+                Break
+              Else
+                While (posG < ll) And (line(posG) <> 32) Do
+                  posG = posG + 1
+                End While
+              End If
+            End While
+            If (handleG < 0) Or (g_heldActive = 0) Or (handleG <> g_heldHandle) Then
+              MockOut("ERR the held prompt is gone")
+            Else
+              If g_moreN > 0 Then
+                MockScanHeld(1)
+              Else
+                MockScanHeld(0)
+              End If
+              If maxNewG > g_overflowAbove Then
+                Dim eposG As Long = 0
+                eposG = MockPutStr(AddressOf(out(0)), eposG, "ERR context_overflow prompt=8 max_new=")
+                eposG = MockPutNum(AddressOf(out(0)), eposG, maxNewG)
+                eposG = MockPutStr(AddressOf(out(0)), eposG, " context=4096: mock overflow")
+                out(eposG) = 10
+                MockFlush(AddressOf(out(0)), eposG + 1)
+              Else
+                Dim pposG As Long = 0
+                pposG = MockPutStr(AddressOf(out(0)), pposG, "PT ")
+                pposG = MockPutNum(AddressOf(out(0)), pposG, g_heldN)
+                pposG = MockPutStr(AddressOf(out(0)), pposG, " ")
+                pposG = MockPutNum(AddressOf(out(0)), pposG, maxNewG)
+                out(pposG) = 10
+                MockFlush(AddressOf(out(0)), pposG + 1)
+                pposG = 0
+                pposG = MockPutStr(AddressOf(out(0)), pposG, "PP ")
+                pposG = MockPutNum(AddressOf(out(0)), pposG, g_heldN)
+                out(pposG) = 32
+                pposG = pposG + 1
+                pposG = MockPutNum(AddressOf(out(0)), pposG, g_heldN)
+                out(pposG) = 10
+                MockFlush(AddressOf(out(0)), pposG + 1)
+                Dim countG As Long = 0
+                Dim tiG As Long = 0
+                Dim stopG As Integer = 0
+                Dim limitG As Long = 5
+                If g_scriptN > 0 Then
+                  limitG = Long(g_scriptN)
+                  If (maxNewG > 0) And (maxNewG < limitG) Then
+                    limitG = maxNewG
+                  End If
+                Else
+                  If maxNewG < limitG Then
+                    limitG = maxNewG
+                  End If
+                End If
+                While (tiG < limitG) And (stopG = 0) Do
+                  If tiG > 0 Then
+                    usleep(20000)
+                  End If
+                  If MockStdinReady() Then
+                    Dim clG As Long = MockReadLine(0, AddressOf(line(0)), 8192)
+                    If clG < 0 Then
+                      _exit(0)
+                    End If
+                    line(clG) = 0
+                    If MockIsQuit(AddressOf(line(0))) Then
+                      _exit(0)
+                    End If
+                    If MockIsStop(AddressOf(line(0))) Then
+                      stopG = 1
+                    End If
+                  End If
+                  If stopG = 0 Then
+                    Dim tposG As Long = 0
+                    Dim tidG As Long = 1000 + tiG
+                    If g_scriptN > 0 Then
+                      tidG = g_scriptIds(tiG)
+                    End If
+                    tposG = MockPutStr(AddressOf(out(0)), tposG, "T ")
+                    tposG = MockPutNum(AddressOf(out(0)), tposG, tidG)
+                    out(tposG) = 10
+                    MockFlush(AddressOf(out(0)), tposG + 1)
+                    countG = countG + 1
+                  End If
+                  tiG = tiG + 1
+                End While
+                Dim dposG As Long = 0
+                dposG = MockPutStr(AddressOf(out(0)), dposG, "DONE ")
+                dposG = MockPutNum(AddressOf(out(0)), dposG, countG)
+                dposG = MockPutStr(AddressOf(out(0)), dposG, " ")
+                dposG = MockPutNum(AddressOf(out(0)), dposG, g_heldN)
+                dposG = MockPutStr(AddressOf(out(0)), dposG, " 0 0 stop")
+                out(dposG) = 10
+                MockFlush(AddressOf(out(0)), dposG + 1)
+              End If
+            End If
+          Else
+            If (line(0) = 80) And (line(1) = 70) And (line(2) = 82) And (line(3) = 69) And (line(4) = 69) And (line(5) = 32) Then
+              ' PFREE <handle>: forget the held prompt. No answer.
+              Dim posF As Long = 6
+              Dim hF As Long = MockNumAt(AddressOf(line(0)), ByRef posF)
+              If (hF = g_heldHandle) And (g_heldActive = 1) Then
+                g_heldActive = 0
+                g_heldLen = 0
+                g_heldN = 0
+              End If
+            End If
+          End If
         End If
       End If
       ' Unknown commands: ignored.
