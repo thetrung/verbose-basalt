@@ -640,7 +640,9 @@ Test "stream: pipeline — a tool call finishes as tool_calls"
   Dim sl2 As Long = Long(StrLen(sse))
   Assert TFindStr(sse, sl2, "\"tool_calls\": [{\"index\": 0, \"id\": \"call_") >= 0
   Assert TFindStr(sse, sl2, "\"name\": \"f\"") >= 0
-  Assert TFindStr(sse, sl2, "\"arguments\": {\"a\": 5}") >= 0
+  ' arguments is a JSON STRING (OpenAI's shape — openai.py json.dumps):
+  ' the raw object text failed the client schema and killed streamed calls
+  Assert TFindStr(sse, sl2, "\"arguments\": \"{\\\"a\\\": 5}\"") >= 0
   Assert TFindStr(sse, sl2, "\"finish_reason\": \"tool_calls\"") >= 0
   Free(sse)
   ArenaDestroy(ByRef a)

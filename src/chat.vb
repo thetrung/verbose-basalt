@@ -1556,7 +1556,7 @@ Private Function ChatToolDelta(ci As Integer, ByRef outLen As Long) As Pointer
   If IsNull(callId) Then
     callId = ""
   End If
-  Dim dlen As Integer = Integer(JsonEscapedByteLen(name, StrLen(name)) + 256 + StrLen(argsJson) + StrLen(callId))
+  Dim dlen As Integer = Integer(JsonEscapedByteLen(name, StrLen(name)) + JsonEscapedByteLen(argsJson, StrLen(argsJson)) + 256 + StrLen(callId))
   Dim d As Pointer = Malloc(Long(dlen) + 1)
   If IsNull(d) Then
     outLen = 0
@@ -1569,9 +1569,13 @@ Private Function ChatToolDelta(ci As Integer, ByRef outLen As Long) As Pointer
   pos = ChatCopy(d, pos, callId, 24)
   pos = ChatPutStr(d, pos, "\", \"type\": \"function\", \"function\": {\"name\": \"")
   pos = ChatEscPos(d, pos, name, StrLen(name))
-  pos = ChatPutStr(d, pos, "\", \"arguments\": ")
-  pos = ChatCopy(d, pos, argsJson, Long(StrLen(argsJson)))
-  pos = ChatPutStr(d, pos, "}}]}")
+  ' arguments is a JSON STRING holding the arguments text — OpenAI's shape
+  ' (openai.py sends json.dumps(...)). Riding the raw object text instead
+  ' failed the client's schema ("Expected string | null | undefined") and
+  ' killed every streamed tool-call turn.
+  pos = ChatPutStr(d, pos, "\", \"arguments\": \"")
+  pos = ChatEscPos(d, pos, argsJson, StrLen(argsJson))
+  pos = ChatPutStr(d, pos, "\"}}]}")
   d(pos) = 0
   Dim p As Pointer = ChatDeltaPayload(d, ByRef outLen)
   Free(d)
