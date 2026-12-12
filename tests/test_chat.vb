@@ -168,14 +168,7 @@ Test "chat: non-streaming reasoning + content"
   Assert TRunChat(ByRef a, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK 20,6,21\"}], \"max_tokens\": 10}", ByRef out) = 0
   Assert out.status = 200
   Assert StrEq(out.contentType, "application/json")
-  Printf("DBG status=%d len=%d\n", out.status, out.bodyLen)
-  If Not IsNull(out.body) Then
-    Printf("DBG body=%s\n", out.body)
-  End If
   Dim doc2 As JsonDoc = JsonParse(ByRef a, out.body)
-  If Not doc2.ok Then
-    Printf("DBG parse failed: errPos=%d errMsg=%s used=%d\n", doc2.errPos, doc2.errMsg, ArenaUsed(ByRef a))
-  End If
   Assert doc2.ok
   Assert StrEq(JsonAsString(ByRef doc2, JsonGet(ByRef doc2, doc2.root, "object"), ""), "chat.completion")
   Dim choices As Integer = JsonGet(ByRef doc2, doc2.root, "choices")
