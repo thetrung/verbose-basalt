@@ -461,6 +461,9 @@ End Function
 ' =============================================================================
 
 Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integer
+  ' The serve journal: every note below also lands in
+  ' ~/.cache/verbose-basalt/serve.log (timestamped, append-only).
+  VbJournalInit()
   ' --- 1. the config ---
   Dim crc As Integer = CfgLoad(configPath)
   If crc <> CFG_OK Then

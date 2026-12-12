@@ -46,9 +46,10 @@ Include "qwen4_chat.vb"
 Include "engine.vb"
 Include "tokenizer.vb"
 Include "sync.vb"
-
-Declare Function time(t As Pointer) As Long
-' open/read/close come from engine.vb's declares (real libc names, no shims).
+Include "time.vb"
+Include "env.vb"
+' open/read/write come from engine.vb's declares (real libc names, no shims);
+' time comes from std/time.vb; the environment from std/env.vb.
 
 Public Static CHAT_OK As Integer = 0
 
@@ -297,27 +298,88 @@ Public Sub ChatNoteRc(prefix As Pointer, rc As Long, tail As Pointer, buf As Poi
 End Sub
 
 ' One log line on stdout, one write, no buffering (python's prints).
+' M4b+: the line also rides the serve journal (below) when it is open.
 Private Sub ChatLogLine(body As Pointer)
-  Dim line(256) As Byte
-  Dim pre As Pointer = "[server] "
-  Dim n As Long = 0
-  Dim i As Integer = 0
-  While pre(i) <> 0 Do
-    line(n) = pre(i)
-    n = n + 1
+  VbJournalLine(body)
+End Sub
+
+' =============================================================================
+' The serve journal: every note rides stdout AND ~/.cache/verbose-basalt/serve.log
+' — timestamped (UTC+7, the deployment's zone), unbuffered, append-only — so a
+' request's whole story (open, guard fires, wrap, finish, any failure's rc and
+' the engine's ERR text) survives a killed server without a systemd journal.
+' The engine's own log stays beside it (engine.log). ServeMain opens the file
+' (VbJournalInit); the test suites drive chat.vb without it, so they never
+' write into the deployment's journal. No rotation: a line per request — the
+' deployment's file to clear when it grows.
+' =============================================================================
+Private Static g_sjFd As Integer = -1
+Private Static g_sjPath As Pointer = 0
+
+Public Sub VbJournalInit()
+  If g_sjFd >= 0 Then
+    Return
+  End If
+  Dim home As Pointer = GetEnv("HOME")
+  If IsNull(home) Then
+    Return
+  End If
+  g_sjPath = home & "/.cache/verbose-basalt/serve.log"
+  ' O_WRONLY|O_CREAT|O_APPEND, mode 0644
+  g_sjFd = open(g_sjPath, 1 Or 64 Or 1024, 420)
+  If g_sjFd < 0 Then
+    g_sjFd = -1
+  End If
+End Sub
+
+' One journal line: "[YYYY-MM-DD HH:MM:SS] [server] body" — one unbuffered
+' write to the journal (when open) and one to stdout. A killed server keeps
+' its last word. The stamp is std/time.vb's (the machine's zone).
+Private Sub VbJournalLine(body As Pointer)
+  Dim line(512) As Byte
+  Dim stamp(24) As Byte
+  Dim p As Integer = 0
+  If TimeStampNow(AddressOf(stamp(0)), 24, True) = 19 Then
+    line(p) = 91
+    p = p + 1
+    Dim si As Integer = 0
+    While si < 19 Do
+      line(p) = stamp(si)
+      p = p + 1
+      si = si + 1
+    End While
+    line(p) = 93
+    p = p + 1
+    line(p) = 32
+    p = p + 1
+  End If
+  line(p) = 91
+  line(p + 1) = 115
+  line(p + 2) = 101
+  line(p + 3) = 114
+  line(p + 4) = 118
+  line(p + 5) = 101
+  line(p + 6) = 114
+  line(p + 7) = 93
+  line(p + 8) = 32
+  p = p + 9
+  Dim i As Long = 0
+  While (body(i) <> 0) And (p < 500) Do
+    line(p) = body(i)
+    p = p + 1
     i = i + 1
   End While
-  i = 0
-  While body(i) <> 0 Do
-    line(n) = body(i)
-    n = n + 1
-    i = i + 1
-  End While
-  line(n) = 10
-  n = n + 1
-  Dim w As Long = write(1, AddressOf(line(0)), n)
-  If w < 0 Then
-    w = 0    ' a lost log line is not worth a retry
+  line(p) = 10
+  p = p + 1
+  If g_sjFd >= 0 Then
+    Dim w As Long = write(g_sjFd, AddressOf(line(0)), p)
+    If w < 0 Then
+      w = 0
+    End If
+  End If
+  Dim w2 As Long = write(1, AddressOf(line(0)), p)
+  If w2 < 0 Then
+    w2 = 0
   End If
 End Sub
 
