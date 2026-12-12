@@ -116,13 +116,9 @@ Private Static g_resBuf(2048) As Byte            ' resolved model path
 Private Static g_flagBuf(65536) As Byte
 Private Static g_flagCount As Integer = 0
 
-' The one raw libc symbol left: snprintf — variadic C printf formatting
-' into the fixed CfgErr buffer. std/strings.vb's StrFmt is a different
-' paradigm (Arena {} templates), so converting the CfgErr call sites is
-' its own decision, not part of the std migration. Everything else comes
-' from std: io.vb (IoFd*/IoPoll*), env.vb (GetEnv), process.vb
-' (fork/dup2/execvp/_exit/kill). The write declare was dead — gone.
-Declare Function snprintf(buf As Pointer, sz As Long, fmt As Pointer, ...) As Integer
+' No raw libc FFI left in this module (the std migration): io.vb
+' (IoFd*/IoPoll*), env.vb (GetEnv), process.vb (fork/dup2/execvp/_exit/
+' kill), strings.vb (StrFmt{,2}/IntToStr for the CfgErr messages).
 
 ' =============================================================================
 ' accessors
@@ -216,12 +212,46 @@ Private Sub CfgSetErr(msg As Pointer)
   g_cfgErr(i) = 0
 End Sub
 
-Private Sub CfgErrFmt(fmt As Pointer, arg1 As Pointer)
-  snprintf(AddressOf(g_cfgErr(0)), 512, fmt, arg1)
+' --- error formatting: std/strings {} templates, no raw snprintf ---
+' Each helper builds the message with StrFmt{,2} in a small throwaway
+' arena, then rides it into the fixed CfgErr buffer via CfgSetErr (the
+' 511-cap + NUL parity of the old snprintf 512). Config errors are
+' load-time-only and rare, so create/destroy per line beats threading an
+' arena through every parse site. Variants by argument shape: F =
+' string(s), I = integer(s) (IntToStr inside, in template order), IS =
+' integer then string. Quirk: {} templates escape literal braces as
+' {{ }} — none of these messages contains a brace.
+Private Sub CfgErrFmt(fmt As Pointer, s1 As Pointer)
+  Dim a As Arena = ArenaCreate(2048)
+  CfgSetErr(StrFmt1(ByRef a, fmt, s1))
+  ArenaDestroy(ByRef a)
 End Sub
 
-Private Sub CfgErrFmt2(fmt As Pointer, arg1 As Pointer, arg2 As Pointer)
-  snprintf(AddressOf(g_cfgErr(0)), 512, fmt, arg1, arg2)
+Private Sub CfgErrFmt2(fmt As Pointer, s1 As Pointer, s2 As Pointer)
+  Dim a As Arena = ArenaCreate(2048)
+  CfgSetErr(StrFmt2(ByRef a, fmt, s1, s2))
+  ArenaDestroy(ByRef a)
+End Sub
+
+Private Sub CfgErrFmtI(fmt As Pointer, i1 As Integer)
+  Dim a As Arena = ArenaCreate(2048)
+  CfgSetErr(StrFmt1(ByRef a, fmt, IntToStr(ByRef a, i1)))
+  ArenaDestroy(ByRef a)
+End Sub
+
+Private Sub CfgErrFmtI2(fmt As Pointer, i1 As Integer, i2 As Integer)
+  Dim a As Arena = ArenaCreate(2048)
+  Dim t1 As Pointer = IntToStr(ByRef a, i1)
+  Dim t2 As Pointer = IntToStr(ByRef a, i2)
+  CfgSetErr(StrFmt2(ByRef a, fmt, t1, t2))
+  ArenaDestroy(ByRef a)
+End Sub
+
+Private Sub CfgErrFmtIS(fmt As Pointer, i1 As Integer, s1 As Pointer)
+  Dim a As Arena = ArenaCreate(2048)
+  Dim t1 As Pointer = IntToStr(ByRef a, i1)
+  CfgSetErr(StrFmt2(ByRef a, fmt, t1, s1))
+  ArenaDestroy(ByRef a)
 End Sub
 
 ' Normalize a config key the way config.py config_name does: strip,
@@ -641,7 +671,7 @@ Public Function CfgLoad(path As Pointer) As Integer
   End If
   Dim fsz As Long = IoFileSize(path)
   If fsz <= 0 Then
-    CfgErrFmt("cannot read config file: %s", path)
+    CfgErrFmt("cannot read config file: {}", path)
     Return CFG_ERR_READ
   End If
   If fsz > 2097152 Then
@@ -652,7 +682,7 @@ Public Function CfgLoad(path As Pointer) As Integer
   Dim a As Arena = ArenaCreate(fsz * 48 + 262144)
   Dim bufRes As IoBuf = IoReadFile(ByRef a, path)
   If Not bufRes.ok Then
-    CfgErrFmt("cannot read config file: %s", path)
+    CfgErrFmt("cannot read config file: {}", path)
     ArenaDestroy(ByRef a)
     Return CFG_ERR_READ
   End If
@@ -685,13 +715,13 @@ Private Function CfgParseDoc(path As Pointer, ByRef a As Arena, src As Pointer) 
     version = JsonAsInt(ByRef doc, verId, CFG_VERSION)
   End If
   If version > CFG_VERSION Then
-    CfgErrFmt2("this is a v%d config; this server reads v%d", Integer(version), Integer(CFG_VERSION))
+    CfgErrFmtI2("this is a v{} config; this server reads v{}", Integer(version), Integer(CFG_VERSION))
     Return CFG_ERR_SHAPE
   End If
   Dim mdlId As Integer = JsonGet(ByRef doc, doc.root, "models")
   Dim vMark As Integer = JsonGet(ByRef doc, doc.root, "v")
   If (version < CFG_VERSION) Or (mdlId < 0) Or (vMark >= 0) Then
-    CfgErrFmt("Basalt requires v%d config, please upgrade (migration tool)", Integer(CFG_VERSION))
+    CfgErrFmtI("Basalt requires v{} config, please upgrade (migration tool)", Integer(CFG_VERSION))
     Return CFG_ERR_SHAPE
   End If
 
@@ -704,7 +734,7 @@ Private Function CfgParseDoc(path As Pointer, ByRef a As Arena, src As Pointer) 
       Return CFG_ERR_SHAPE
     End If
     If Not ((StrEq(k, "version")) Or (StrEq(k, "server")) Or (StrEq(k, "engine")) Or (StrEq(k, "models"))) Then
-      CfgErrFmt("unexpected key '%s'", k)
+      CfgErrFmt("unexpected key '{}'", k)
       Return CFG_ERR_SHAPE
     End If
     child = JsonNext(ByRef doc, child)
@@ -733,11 +763,11 @@ Private Function CfgParseDoc(path As Pointer, ByRef a As Arena, src As Pointer) 
         Return CFG_ERR_SHAPE
       End If
       If CfgIsEntryOption(nname) Or CfgIsModelOption(nname) Then
-        CfgErrFmt2("server.%s: a model setting, set it under 'engine' or in a model entry", nname, nname)
+        CfgErrFmt2("server.{}: a model setting, set it under 'engine' or in a model entry", nname, nname)
         Return CFG_ERR_SHAPE
       End If
       If Not CfgIsServerOption(nname) Then
-        CfgErrFmt2("server.%s: not a server option (engine flags go under 'engine')", nname, nname)
+        CfgErrFmt2("server.{}: not a server option (engine flags go under 'engine')", nname, nname)
         Return CFG_ERR_SHAPE
       End If
       If StrEq(nname, "port") Then
@@ -792,15 +822,15 @@ Private Function CfgParseDoc(path As Pointer, ByRef a As Arena, src As Pointer) 
       CfgNormKey(k, nbuf)
       Dim nname As Pointer = AddressOf(nbuf(0))
       If CfgIsEntryOption(nname) Then
-        CfgErrFmt2("engine.%s: set it in a model entry", nname, nname)
+        CfgErrFmt2("engine.{}: set it in a model entry", nname, nname)
         Return CFG_ERR_SHAPE
       End If
       If CfgIsModelOption(nname) Then
-        CfgErrFmt2("engine.%s: P0.3 — set model options in the model entry", nname, nname)
+        CfgErrFmt2("engine.{}: P0.3 — set model options in the model entry", nname, nname)
         Return CFG_ERR_SHAPE
       End If
       If CfgIsServerOption(nname) Then
-        CfgErrFmt2("engine.%s: a server option, set it under 'server'", nname, nname)
+        CfgErrFmt2("engine.{}: a server option, set it under 'server'", nname, nname)
         Return CFG_ERR_SHAPE
       End If
       If g_shCount >= CFG_MAX_KEYS Then
@@ -830,7 +860,7 @@ Private Function CfgParseDoc(path As Pointer, ByRef a As Arena, src As Pointer) 
     Return CFG_ERR_SHAPE
   End If
   If mCount > CFG_MAX_MODELS Then
-    CfgErrFmt2("too many models (%d; P0.3 supports %d)", Integer(mCount), Integer(CFG_MAX_MODELS))
+    CfgErrFmtI2("too many models ({}; P0.3 supports {})", Integer(mCount), Integer(CFG_MAX_MODELS))
     Return CFG_ERR_SHAPE
   End If
 
@@ -842,7 +872,7 @@ Private Function CfgParseDoc(path As Pointer, ByRef a As Arena, src As Pointer) 
   While mi < mCount Do
     Dim entryId As Integer = JsonAt(ByRef doc, mdlId, mi)
     If Not JsonIsObject(ByRef doc, entryId) Then
-      CfgErrFmt("'models[%d]' must be an object", Integer(mi))
+      CfgErrFmtI("'models[{}]' must be an object", Integer(mi))
       Return CFG_ERR_SHAPE
     End If
 
@@ -871,12 +901,12 @@ Private Function CfgParseDoc(path As Pointer, ByRef a As Arena, src As Pointer) 
 
       If StrEq(nname, "model") Then
         If Not JsonIsString(ByRef doc, vid) Then
-          CfgErrFmt("'models[%d]': 'model' names the model file", Integer(mi))
+          CfgErrFmtI("'models[{}]': 'model' names the model file", Integer(mi))
           Return CFG_ERR_VALUE
         End If
         Dim mraw As Pointer = JsonAsString(ByRef doc, vid, 0)
         If StrLen(mraw) = 0 Then
-          CfgErrFmt("'models[%d]': 'model' names the model file", Integer(mi))
+          CfgErrFmtI("'models[{}]': 'model' names the model file", Integer(mi))
           Return CFG_ERR_VALUE
         End If
         ' expanduser: a leading ~ becomes $HOME
@@ -972,12 +1002,12 @@ Private Function CfgParseDoc(path As Pointer, ByRef a As Arena, src As Pointer) 
 
       If StrEq(nname, "alias") Then
         If Not JsonIsString(ByRef doc, vid) Then
-          CfgErrFmt("'models[%d].alias: expected a string", Integer(mi))
+          CfgErrFmtI("'models[{}].alias: expected a string", Integer(mi))
           Return CFG_ERR_VALUE
         End If
         Dim als As Pointer = JsonAsString(ByRef doc, vid, 0)
         If StrLen(als) > 120 Then
-          CfgErrFmt("'models[%d].alias: too long", Integer(mi))
+          CfgErrFmtI("'models[{}].alias: too long", Integer(mi))
           Return CFG_ERR_VALUE
         End If
         Dim ap As Pointer = PtrAdd(AddressOf(g_cfgAliasPool(0)), Integer(mi * 128))
@@ -1023,7 +1053,7 @@ Private Function CfgParseDoc(path As Pointer, ByRef a As Arena, src As Pointer) 
       End If
 
       If CfgIsServerOption(nname) Then
-        CfgErrFmt2("'models[%d].%s: a server option, set it under 'server'", Integer(mi), nname)
+        CfgErrFmtIS("'models[{}].{}: a server option, set it under 'server'", Integer(mi), nname)
         Return CFG_ERR_SHAPE
       End If
 
@@ -1045,7 +1075,7 @@ Private Function CfgParseDoc(path As Pointer, ByRef a As Arena, src As Pointer) 
 
     ' every entry must name its model file
     If g_mModelSeen = 0 Then
-      CfgErrFmt("'models[%d]: 'model' names the model file", Integer(mi))
+      CfgErrFmtI("'models[{}]: 'model' names the model file", Integer(mi))
       Return CFG_ERR_VALUE
     End If
 
@@ -1308,7 +1338,7 @@ Public Function CfgValidateModel(i As Integer, flags() As Pointer, flagCount As 
     Dim w As Pointer = CfgModelWord(i, j)
     If (w(0) = 45) And (w(1) = 45) Then
       If Not CfgFlagHas(flags, flagCount, w) Then
-        CfgErrFmt2("%s is not an engine flag", w, w)
+        CfgErrFmt2("{} is not an engine flag", w, w)
         Return CFG_ERR_FLAG
       End If
     End If
