@@ -5,10 +5,9 @@
 ' request events, ERR, STOP, READY timeout, exec failure, shutdown.
 
 Include "engine.vb"
+Include "env.vb"
 Include "../../verbose-lang/tests/harness.vb"
 
-Declare Function setenv(name As Pointer, value As Pointer, overwrite As Integer) As Integer
-Declare Function unsetenv(name As Pointer) As Integer
 
 Private Static g_mockPath As Pointer = "tests/mock/mock_engine"
 Private Static g_logPath As Pointer = "/tmp/vb_basalt_mock.log"
@@ -65,12 +64,12 @@ End Function
 
 ' Read a whole small file into a NUL-terminated stack buffer; length or -1.
 Private Function TReadSmallFile(path As Pointer, buf As Pointer, cap As Long) As Long
-  Dim fd As Integer = open(path, 0, 0)
+  Dim fd As Integer = IoFdOpen(path, IoO_RDONLY, 0)
   If fd < 0 Then
     Return -1
   End If
-  Dim n As Long = read(fd, buf, cap - 1)
-  close(fd)
+  Dim n As Long = IoFdRead(fd, buf, cap - 1)
+  IoFdClose(fd)
   If n < 0 Then
     Return -1
   End If
@@ -127,7 +126,7 @@ Test "engine: GENT request — PT/PP/T events + DONE, twice in a row"
 End Test
 
 Test "engine: EngGenerateEx — sampling words, clip, plain/cut spans on the wire"
-  Assert setenv("MOCK_ECHO_GENT", "1", 1) = 0
+  Assert SetEnv("MOCK_ECHO_GENT", "1", True)
   Assert TStartMock(5000) = ENG_OK
   TResetEvents()
   Dim plainA(2) As Integer = (0, 5)
@@ -153,7 +152,7 @@ Test "engine: EngGenerateEx — sampling words, clip, plain/cut spans on the wir
   Assert strcmp(EngInfoGet("gent_plain"), "plain=0:5,5:12") = 0
   Assert strcmp(EngInfoGet("gent_cut"), "cut=5") = 0
   Assert EngQuit() = 0
-  Assert unsetenv("MOCK_ECHO_GENT") = 0
+  Assert UnsetEnv("MOCK_ECHO_GENT")
 End Test
 
 Test "engine: ERR line fails the request; engine stays usable"
@@ -189,11 +188,11 @@ Test "engine: STOP ends an in-flight request early"
   ' Wait until the first token proves the decode is in flight, then STOP.
   Dim guard As Integer = 0
   While (g_tokCount = 0) And (guard < 1000) Do
-    usleep(1000)
+    TimeSleepUs(1000)
     guard = guard + 1
   End While
   Assert g_tokCount >= 1
-  usleep(25000)
+  TimeSleepUs(25000)
   EngStopRequest()
   Assert ThreadJoin(tid, 0) = 0
   Assert g_stopGenRc = ENG_GEN_DONE
@@ -203,10 +202,10 @@ Test "engine: STOP ends an in-flight request early"
 End Test
 
 Test "engine: READY timeout tears the engine down"
-  Assert setenv("MOCK_NO_READY", "1", 1) = 0
+  Assert SetEnv("MOCK_NO_READY", "1", True)
   Assert TStartMock(300) = ENG_READY_TIMEOUT
   Assert Not EngIsReady()
-  Assert unsetenv("MOCK_NO_READY") = 0
+  Assert UnsetEnv("MOCK_NO_READY")
 End Test
 
 Test "engine: exec failure reports died-early"
@@ -226,7 +225,7 @@ End Test
 ' Crash/hang modes are prompt-triggered (CRASHME/HANGME) — no env state.
 Private Sub TCleanup()
   Dim rc As Integer = EngQuit()
-  rc = unsetenv("MOCK_NO_READY")
+  UnsetEnv("MOCK_NO_READY")  ' bare: glibc answers 0 even for an absent name (std/env.vb quirk note)
 End Sub
 
 ' Wait for the watchdog to perform `want` respawns — the honest restart
@@ -234,7 +233,7 @@ End Sub
 Private Function TWaitRestarts(want As Integer, guardMs As Integer) As Boolean
   Dim guard As Integer = 0
   While (EngRestartCount() < want) And (guard < guardMs) Do
-    usleep(50000)
+    TimeSleepUs(50000)
     guard = guard + 1
   End While
   Return EngRestartCount() >= want
@@ -246,7 +245,7 @@ End Function
 Private Function TWaitReady(guardMs As Integer) As Boolean
   Dim guard As Integer = 0
   While (Not EngIsReady()) And (guard < guardMs) Do
-    usleep(50000)
+    TimeSleepUs(50000)
     guard = guard + 1
   End While
   Return EngIsReady()
@@ -256,7 +255,7 @@ End Function
 Private Function TWaitIdle(guardMs As Integer) As Boolean
   Dim guard As Integer = 0
   While EngIsReady() And (guard < guardMs) Do
-    usleep(50000)
+    TimeSleepUs(50000)
     guard = guard + 1
   End While
   Return Not EngIsReady()

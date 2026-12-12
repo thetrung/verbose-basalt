@@ -38,8 +38,11 @@ Include "engine.vb"
 Include "chat.vb"
 Include "http.vb"
 Include "strings.vb"
+Include "env.vb"      ' GetEnv — explicit (chat.vb pulls it too; diamond-safe)
+Include "time.vb"     ' TimeNow — explicit (engine/chat pull it too)
 
-Declare Function getenv(name As Pointer) As Pointer
+' No raw libc FFI left in main: env via std/env.vb, the serve clock via
+' std/time.vb's TimeNow; fd-level work lives in engine.vb/chat.vb (std/io.vb).
 
 Private Static g_serveAlias As Pointer = 0
 Private Static g_serveCreated As Long = 0
@@ -529,7 +532,7 @@ Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integ
 
   ' --- 4. the engine log: $HOME/.cache/verbose-basalt/engine.log ---
   Dim logPath As Pointer = 0
-  Dim home As Pointer = getenv("HOME")
+  Dim home As Pointer = GetEnv("HOME")
   If Not IsNull(home) Then
     logPath = home & "/.cache/verbose-basalt/engine.log"
   End If
@@ -587,8 +590,7 @@ Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integ
   ChatSetThinkingGuard(grLoopText, grBlocksText)
   ChatSetThinkingBudget(grBudgetText)
   ChatSetAnswerRoom(grRoomText)
-  Dim tv(16) As Byte
-  g_serveCreated = time(AddressOf(tv(0)))
+  g_serveCreated = TimeNow()
   g_serveAlias = alias
 
   Dim opts As HttpServerOptions

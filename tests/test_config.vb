@@ -171,7 +171,7 @@ Test "config: path resolution (relative, parent, absolute, ~)"
   ' leading ~ expands to $HOME
   TWriteCfg("cfg/tilde.json", "{ \"version\": 2, \"models\": [{ \"model\": \"~/x.basalt\" }] }")
   Assert CfgLoad(TPath("cfg/tilde.json")) = CFG_OK
-  Dim home As Pointer = getenv("HOME")
+  Dim home As Pointer = GetEnv("HOME")
   If Not IsNull(home) Then
     Assert StrEq(CfgModelPath(0), TJoin2(home, "/x.basalt"))
   End If

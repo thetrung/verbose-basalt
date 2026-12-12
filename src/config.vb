@@ -47,6 +47,7 @@ Include "json.vb"
 Include "io.vb"
 Include "strings.vb"
 Include "process.vb"
+Include "env.vb"
 
 Public Static CFG_VERSION As Integer = 2
 
@@ -115,12 +116,12 @@ Private Static g_resBuf(2048) As Byte            ' resolved model path
 Private Static g_flagBuf(65536) As Byte
 Private Static g_flagCount As Integer = 0
 
-' extra libc FFI (real symbols; duplicates across units are legal)
-Declare Function read(fd As Integer, buf As Pointer, count As Long) As Long
-Declare Function write(fd As Integer, buf As Pointer, count As Long) As Long
-Declare Function close(fd As Integer) As Integer
-Declare Function poll(fds As Pointer, nfds As Integer, timeoutMs As Integer) As Integer
-Declare Function getenv(name As Pointer) As Pointer
+' The one raw libc symbol left: snprintf — variadic C printf formatting
+' into the fixed CfgErr buffer. std/strings.vb's StrFmt is a different
+' paradigm (Arena {} templates), so converting the CfgErr call sites is
+' its own decision, not part of the std migration. Everything else comes
+' from std: io.vb (IoFd*/IoPoll*), env.vb (GetEnv), process.vb
+' (fork/dup2/execvp/_exit/kill). The write declare was dead — gone.
 Declare Function snprintf(buf As Pointer, sz As Long, fmt As Pointer, ...) As Integer
 
 ' =============================================================================
@@ -892,7 +893,7 @@ Private Function CfgParseDoc(path As Pointer, ByRef a As Arena, src As Pointer) 
           End If
         End If
         If mraw(0) = 126 Then
-          Dim home As Pointer = getenv("HOME")
+          Dim home As Pointer = GetEnv("HOME")
           If Not IsNull(home) Then
             Dim hlen As Integer = StrLen(home)
             If (hlen + StrLen(mraw)) > 2000 Then
@@ -1180,18 +1181,18 @@ Public Function CfgEngineFlags(bin As Pointer, outBuf() As Pointer, maxFlags As 
   lsArgv(2) = 0
   Dim pid As Integer = fork()
   If pid < 0 Then
-    close(prfd)
-    close(pwfd)
+    IoFdClose(prfd)
+    IoFdClose(pwfd)
     Return CFG_FLAGS_UNRUNNABLE
   End If
   If pid = 0 Then
-    close(prfd)
+    IoFdClose(prfd)
     dup2(pwfd, 1)
-    close(pwfd)
+    IoFdClose(pwfd)
     execvp(bin, AddressOf(lsArgv(0)))
     _exit(PROC_EXEC_FAIL_CODE)
   End If
-  close(pwfd)
+  IoFdClose(pwfd)
 
   ' read to EOF with a 30 s no-data deadline (Python timeout=30)
   Dim total As Integer = 0
@@ -1199,10 +1200,8 @@ Public Function CfgEngineFlags(bin As Pointer, outBuf() As Pointer, maxFlags As 
   Dim killed As Integer = 0
   While True Do
     Dim pf(8) As Byte
-    PtrWrite(AddressOf(pf(0)), Integer, prfd)
-    pf(4) = 25
-    pf(5) = 0
-    Dim pr As Integer = poll(AddressOf(pf(0)), 1, 1000)
+    IoPollSet(AddressOf(pf(0)), 0, prfd, IoPollIn Or IoPollErr Or IoPollHup)
+    Dim pr As Integer = IoPollWait(AddressOf(pf(0)), 1, 1000)
     If pr < 0 Then
       killed = 1
       Break
@@ -1218,13 +1217,13 @@ Public Function CfgEngineFlags(bin As Pointer, outBuf() As Pointer, maxFlags As 
     If total >= 65535 Then
       Break
     End If
-    Dim n As Long = read(prfd, PtrAdd(AddressOf(g_flagBuf(0)), Integer(total)), Long(65535 - total))
+    Dim n As Long = IoFdRead(prfd, PtrAdd(AddressOf(g_flagBuf(0)), Integer(total)), Long(65535 - total))
     If n <= 0 Then
       Break
     End If
     total = total + Integer(n)
   End While
-  close(prfd)
+  IoFdClose(prfd)
   If killed = 1 Then
     kill(pid, PROC_SIGKILL)
   End If

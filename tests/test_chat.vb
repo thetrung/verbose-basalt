@@ -11,8 +11,6 @@ Include "chat.vb"
 Include "http.vb"
 Include "../../verbose-lang/tests/harness.vb"
 
-Declare Function setenv(name As Pointer, value As Pointer, overwrite As Integer) As Integer
-Declare Function unsetenv(name As Pointer) As Integer
 
 Private Static g_packPath As Pointer = "/tmp/vb_chat_test.basalt"
 Private Static g_mockPath As Pointer = "tests/mock/mock_engine"
@@ -356,8 +354,8 @@ Test "chat: engine ERR reads as 500 (mock overflow)"
 End Test
 
 Test "chat: sampling words and the clip word on the wire"
-  Assert setenv("MOCK_ECHO_GENT", "1", 1) = 0
-  Assert setenv("MOCK_OVERFLOW_ABOVE", "1000000", 1) = 0
+  Assert SetEnv("MOCK_ECHO_GENT", "1", True)
+  Assert SetEnv("MOCK_OVERFLOW_ABOVE", "1000000", True)
   Assert TSetup() = 0
   Dim a As Arena = ArenaCreate(4194304)
   Dim out As ChatOut
@@ -378,8 +376,8 @@ Test "chat: sampling words and the clip word on the wire"
   Assert strcmp(EngInfoGet("gent_clip"), "1") = 0
   ArenaDestroy(ByRef a)
   TEnd()
-  Assert unsetenv("MOCK_ECHO_GENT") = 0
-  Assert unsetenv("MOCK_OVERFLOW_ABOVE") = 0
+  Assert UnsetEnv("MOCK_ECHO_GENT")
+  Assert UnsetEnv("MOCK_OVERFLOW_ABOVE")
 End Test
 
 ' =============================================================================

@@ -24,6 +24,9 @@
 Include "process.vb"
 Include "sync.vb"
 Include "threads.vb"   ' ThreadSpawn/ThreadJoin — no more per-repo pthread FFI
+Include "io.vb"        ' IoFd* fd-level I/O + IoPoll* wait — no raw libc fd FFI
+Include "time.vb"      ' TimeMonoMs/TimeSleepUs — watchdog + pacing sleeps
+Include "strings.vb"   ' StrLen — no raw strlen
 
 ' Library version marker: 0 = skeleton, 1 = P0.2 M1 (engine supervisor core),
 ' 2 = P0.2 M2 (crash detection, restart policy, silence watchdog),
@@ -32,25 +35,17 @@ Include "threads.vb"   ' ThreadSpawn/ThreadJoin — no more per-repo pthread FFI
 ' 5 = guards M2 (held prompts: EngRegisterPrompt/EngGenerateIds/EngFreePrompt).
 Public Static BASALT_SERVE_VERSION As Long = 5
 
-' Extra libc FFI (real symbols; duplicate Declare across units is legal).
-Declare Function read(fd As Integer, buf As Pointer, count As Long) As Long
-Declare Function write(fd As Integer, buf As Pointer, count As Long) As Long
-Declare Function poll(fds As Pointer, nfds As Integer, timeoutMs As Integer) As Integer
-Declare Function usleep(usec As Long) As Integer
-Declare Function open(path As Pointer, flags As Integer, mode As Integer) As Integer
-Declare Function close(fd As Integer) As Integer
-Declare Function chdir(path As Pointer) As Integer
-Declare Function strlen(s As Pointer) As Long
-' Monotonic clock for the silence watchdog (M2). clockid 1 = CLOCK_MONOTONIC
-' on Linux/macOS; timespec = two i64 fields.
-Declare Function clock_gettime(clockId As Integer, ts As Pointer) As Integer
+' No raw libc FFI in this module anymore (the refactor onto std/):
+' fd-level I/O + poll come from std/io.vb (IoFd*/IoO_*/IoPoll*), the
+' monotonic watchdog clock + pacing sleeps from std/time.vb
+' (TimeMonoMs/TimeSleepUs — quirks noted there: EINTR can cut a sleep
+' short; mono is not comparable with wall TimeNow), string lengths from
+' std/strings.vb (StrLen), and the spawn's cwd switch from
+' std/process.vb (ProcChdir). Duplicate Declare across units is legal,
+' but a std wrapper with the quirk documented beats a raw symbol.
 
-' --- open() flags for the log file (LINUX values; macOS differs on
-' O_CREAT/O_TRUNC/O_APPEND — a port task, not today's target). ---
-Private Static ENG_O_WRONLY As Integer = 1
-Private Static ENG_O_CREAT As Integer = 64
-Private Static ENG_O_TRUNC As Integer = 512
-Private Static ENG_O_APPEND As Integer = 1024
+' --- log-file mode (0644). The O_* flag values live in std/io.vb
+' (IoO_*, LINUX values; the macOS port task is noted there). ---
 Private Static ENG_LOG_MODE As Integer = 420 ' 0644
 
 ' --- engine line-buffer cap (a line this long is a protocol violation) ---
@@ -263,15 +258,12 @@ Private Function EngCaseEq4(p As Pointer, lit As Pointer) As Boolean
   Return True
 End Function
 
-' Monotonic milliseconds (clock_gettime CLOCK_MONOTONIC, clockid 1 on
-' Linux/macOS; timespec = two i64 fields). Wrap-immune for any sane
-' runtime (~292 million years at 1 ms ticks on i64).
+' Monotonic milliseconds for the silence watchdog — std/time.vb's
+' TimeMonoMs (wrap-immune: ~292 million years at 1 ms ticks on i64;
+' quirk noted there: never compare it with wall TimeNow — boot epoch
+' vs 1970).
 Private Function EngNowMs() As Long
-  Dim ts(16) As Byte
-  clock_gettime(1, AddressOf(ts(0)))
-  Dim sec As Long = PtrRead(AddressOf(ts(0)), Long)
-  Dim nsec As Long = PtrRead(AddressOf(ts(8)), Long)
-  Return sec * Long(1000) + nsec / Long(1000000)
+  Return TimeMonoMs()
 End Function
 
 ' =============================================================================
@@ -282,7 +274,7 @@ End Function
 Private Sub EngInfoSet(key As Pointer, keyLen As Integer, val As Pointer, valLen As Integer)
   Dim i As Integer = 0
   While i < g_infoN Do
-    If Integer(strlen(g_infoKey(i))) = Integer(keyLen) Then
+    If StrLen(g_infoKey(i)) = keyLen Then
       If EngMemEqN(g_infoKey(i), key, Long(keyLen)) Then
         Dim nv As Pointer = Malloc(Long(valLen) + 1)
         If Not IsNull(nv) Then
@@ -420,17 +412,10 @@ Private Sub EngHandleLine(line As Pointer, len As Long)
     ' mirror the refusal to the engine log: the line is consumed below, and
     ' a registration failure without its reason is undebuggable from outside
     If g_logFd >= 0 Then
-      Dim reoff As Long = 0
-      While reoff < len Do
-        Dim rw As Long = write(g_logFd, PtrAdd(line, reoff), len - reoff)
-        If rw <= 0 Then
-          Break
-        End If
-        reoff = reoff + rw
-      End While
-      Dim rnlb(2) As Byte
-      rnlb(0) = 10
-      write(g_logFd, AddressOf(rnlb(0)), 1)
+      ' IoFdWriteAll carries the partial-write loop a pipe demands — the
+      ' hand-rolled reoff loop this replaces is exactly what std owns now.
+      IoFdWriteAll(g_logFd, line, len)
+      IoFdWriteAll(g_logFd, "\n", 1)
     End If
     Return
   End If
@@ -483,17 +468,8 @@ Private Sub EngHandleLine(line As Pointer, len As Long)
     ' Unknown stdout line: mirror it to the engine log (Python parity:
     ' log_unparsed) — console figures, "auto flags:" notes, anything else.
     If g_logFd >= 0 Then
-      Dim off As Long = 0
-      While off < len Do
-        Dim w As Long = write(g_logFd, PtrAdd(line, off), len - off)
-        If w <= 0 Then
-          Break
-        End If
-        off = off + w
-      End While
-      Dim nlb(8) As Byte
-      nlb(0) = 10
-      write(g_logFd, AddressOf(nlb(0)), 1)
+      IoFdWriteAll(g_logFd, line, len)
+      IoFdWriteAll(g_logFd, "\n", 1)
     End If
     Return
   End If
@@ -553,10 +529,8 @@ Private Function EngReaderThread(arg As Pointer) As Pointer
     ' teardown is never held hostage by a blocked read) and the silence
     ' deadline can fire between engine lines (M2).
     Dim pf(8) As Byte
-    PtrWrite(AddressOf(pf(0)), Integer, g_fromEngR)
-    pf(4) = 25  ' POLLIN|POLLERR|POLLHUP (short LE: 1|8|16)
-    pf(5) = 0
-    Dim pr As Integer = poll(AddressOf(pf(0)), 1, 250)
+    IoPollSet(AddressOf(pf(0)), 0, g_fromEngR, IoPollIn Or IoPollErr Or IoPollHup)
+    Dim pr As Integer = IoPollWait(AddressOf(pf(0)), 1, 250)
     If pr < 0 Then
       Break
     End If
@@ -588,7 +562,7 @@ Private Function EngReaderThread(arg As Pointer) As Pointer
     If doRead = 0 Then
       Continue
     End If
-    Dim n As Long = read(g_fromEngR, PtrAdd(g_lineBuf, g_lineUsed), g_lineCap - g_lineUsed)
+    Dim n As Long = IoFdRead(g_fromEngR, PtrAdd(g_lineBuf, g_lineUsed), g_lineCap - g_lineUsed)
     If n <= 0 Then
       Break
     End If
@@ -639,19 +613,12 @@ End Function
 Private Function EngErrPumpThread(arg As Pointer) As Pointer
   Dim chunk(4096) As Byte
   While g_alive = 1 Do
-    Dim n As Long = read(g_errR, AddressOf(chunk(0)), 4096)
+    Dim n As Long = IoFdRead(g_errR, AddressOf(chunk(0)), 4096)
     If n <= 0 Then
       Break
     End If
     If g_logFd >= 0 Then
-      Dim off As Long = 0
-      While off < n Do
-        Dim w As Long = write(g_logFd, PtrAdd(chunk, off), n - off)
-        If w <= 0 Then
-          Break
-        End If
-        off = off + w
-      End While
+      IoFdWriteAll(g_logFd, AddressOf(chunk(0)), n)
     End If
   End While
   Return 0
@@ -676,7 +643,7 @@ Private Sub EngReap()
     If wr = g_pid Then
       Break
     End If
-    usleep(50000)
+    TimeSleepUs(50000)
     i = i + 1
   End While
   If wr <> g_pid Then
@@ -687,7 +654,7 @@ Private Sub EngReap()
       If wr = g_pid Then
         Break
       End If
-      usleep(50000)
+      TimeSleepUs(50000)
       i = i + 1
     End While
   End If
@@ -729,19 +696,19 @@ Private Sub EngTeardown()
     g_tidErr = 0
   End If
   If g_toEngW >= 0 Then
-    close(g_toEngW)
+    IoFdClose(g_toEngW)
     g_toEngW = -1
   End If
   If g_fromEngR >= 0 Then
-    close(g_fromEngR)
+    IoFdClose(g_fromEngR)
     g_fromEngR = -1
   End If
   If g_errR >= 0 Then
-    close(g_errR)
+    IoFdClose(g_errR)
     g_errR = -1
   End If
   If g_logFd >= 0 Then
-    close(g_logFd)
+    IoFdClose(g_logFd)
     g_logFd = -1
   End If
   If Not IsNull(g_lineBuf) Then
@@ -798,13 +765,13 @@ Private Sub EngOpenLog(truncate As Integer)
   If IsNull(g_logPathSaved) Then
     Return
   End If
-  Dim flags As Integer = ENG_O_WRONLY Or ENG_O_CREAT
+  Dim flags As Integer = IoO_WRONLY Or IoO_CREAT
   If truncate <> 0 Then
-    flags = flags Or ENG_O_TRUNC
+    flags = flags Or IoO_TRUNC
   Else
-    flags = flags Or ENG_O_APPEND
+    flags = flags Or IoO_APPEND
   End If
-  g_logFd = open(g_logPathSaved, flags, ENG_LOG_MODE)
+  g_logFd = IoFdOpen(g_logPathSaved, flags, ENG_LOG_MODE)
   If g_logFd < 0 Then
     g_logFd = -1
   End If
@@ -813,15 +780,15 @@ End Sub
 ' Close the parent-side pipe ends (failure paths).
 Private Sub EngCloseParentFds()
   If g_toEngW >= 0 Then
-    close(g_toEngW)
+    IoFdClose(g_toEngW)
     g_toEngW = -1
   End If
   If g_fromEngR >= 0 Then
-    close(g_fromEngR)
+    IoFdClose(g_fromEngR)
     g_fromEngR = -1
   End If
   If g_errR >= 0 Then
-    close(g_errR)
+    IoFdClose(g_errR)
     g_errR = -1
   End If
 End Sub
@@ -833,12 +800,12 @@ End Sub
 Private Function EngForkAndWire(toEngR As Integer, toEngW As Integer, fromEngR As Integer, fromEngW As Integer, errR As Integer, errW As Integer) As Integer
   Dim pid As Integer = fork()
   If pid < 0 Then
-    close(toEngR)
-    close(toEngW)
-    close(fromEngR)
-    close(fromEngW)
-    close(errR)
-    close(errW)
+    IoFdClose(toEngR)
+    IoFdClose(toEngW)
+    IoFdClose(fromEngR)
+    IoFdClose(fromEngW)
+    IoFdClose(errR)
+    IoFdClose(errW)
     Return -1
   End If
   If pid = 0 Then
@@ -846,24 +813,32 @@ Private Function EngForkAndWire(toEngR As Integer, toEngW As Integer, fromEngR A
     dup2(toEngR, 0)
     dup2(fromEngW, 1)
     dup2(errW, 2)
-    close(toEngR)
-    close(toEngW)
-    close(fromEngR)
-    close(fromEngW)
-    close(errR)
-    close(errW)
+    IoFdClose(toEngR)
+    IoFdClose(toEngW)
+    IoFdClose(fromEngR)
+    IoFdClose(fromEngW)
+    IoFdClose(errR)
+    IoFdClose(errW)
     If Not IsNull(g_cwdPath) Then
-      chdir(g_cwdPath)
+      ' Refactor robustness: the old raw chdir ignored its rc — a failed
+      ' switch let the engine exec in an unknown cwd. Fail the spawn
+      ' instead; the parent's ready-wait already handles an early child
+      ' death (ENG_DIED_EARLY), and 127 is the exec-fail code.
+      If Not ProcChdir(g_cwdPath) Then
+        Dim cmsg As Pointer = "verbose-basalt: engine cwd chdir failed\n"
+        IoFdWriteAll(2, cmsg, Long(StrLen(cmsg)))
+        _exit(PROC_EXEC_FAIL_CODE)
+      End If
     End If
     execvp(g_binPath, g_argvSaved)
-    write(2, "verbose-basalt: engine exec failed\n", 35)
+    IoFdWriteAll(2, "verbose-basalt: engine exec failed\n", 35)
     _exit(PROC_EXEC_FAIL_CODE)
   End If
 
   ' --- parent: keep only our ends ---
-  close(toEngR)
-  close(fromEngW)
-  close(errW)
+  IoFdClose(toEngR)
+  IoFdClose(fromEngW)
+  IoFdClose(errW)
   SpinLockAcquire(ByRef g_lock)
   g_pid = pid
   g_toEngW = toEngW
@@ -899,17 +874,17 @@ Private Function EngOpenPipes(ByRef toEngR As Integer, ByRef toEngW As Integer, 
   toEngR = PtrRead(AddressOf(toEng(0)), Integer)
   toEngW = PtrRead(AddressOf(toEng(4)), Integer)
   If pipe(AddressOf(fromEng(0))) <> 0 Then
-    close(toEngR)
-    close(toEngW)
+    IoFdClose(toEngR)
+    IoFdClose(toEngW)
     Return -1
   End If
   fromEngR = PtrRead(AddressOf(fromEng(0)), Integer)
   fromEngW = PtrRead(AddressOf(fromEng(4)), Integer)
   If pipe(AddressOf(errPipe(0))) <> 0 Then
-    close(toEngR)
-    close(toEngW)
-    close(fromEngR)
-    close(fromEngW)
+    IoFdClose(toEngR)
+    IoFdClose(toEngW)
+    IoFdClose(fromEngR)
+    IoFdClose(fromEngW)
     Return -1
   End If
   errR = PtrRead(AddressOf(errPipe(0)), Integer)
@@ -951,7 +926,7 @@ Private Function EngLaunch() As Integer
       EngTeardown()
       Return ENG_DIED_EARLY
     End If
-    usleep(2000)
+    TimeSleepUs(2000)
     waitedMs = waitedMs + 2
   End While
   SpinLockAcquire(ByRef g_lock)
@@ -1004,7 +979,7 @@ End Function
 ' idle slot. Serialized against EngStart/EngQuit by g_lifeLock.
 Private Function EngWatchThread(arg As Pointer) As Pointer
   While g_watchStop = 0 Do
-    usleep(100000)
+    TimeSleepUs(100000)
     SpinLockAcquire(ByRef g_lock)
     Dim eofNow As Integer = g_eof
     Dim aliveNow As Integer = g_alive
@@ -1132,7 +1107,7 @@ Private Sub EngSendCtrl(word As Pointer)
   If g_toEngW < 0 Then
     Return
   End If
-  Dim wl As Long = strlen(word)
+  Dim wl As Long = Long(StrLen(word))
   Dim buf(64) As Byte
   If wl > 60 Then
     Return
@@ -1140,14 +1115,10 @@ Private Sub EngSendCtrl(word As Pointer)
   EngCopyBytes(AddressOf(buf(0)), word, wl)
   buf(wl) = 10
   SpinLockAcquire(ByRef g_wlock)
-  Dim off As Long = 0
-  While off < wl + 1 Do
-    Dim w As Long = write(g_toEngW, PtrAdd(AddressOf(buf(0)), off), wl + 1 - off)
-    If w <= 0 Then
-      Break
-    End If
-    off = off + w
-  End While
+  ' IoFdWriteAll carries the partial-write loop (the hand-rolled offset
+  ' resume this replaces). A failed write is ignored exactly as the old
+  ' loop broke out — the read side / watchdog detects a dead engine.
+  IoFdWriteAll(g_toEngW, AddressOf(buf(0)), wl + 1)
   SpinLockRelease(ByRef g_wlock)
 End Sub
 
@@ -1328,7 +1299,7 @@ Private Function EngRunEx(opts As EngGenOpts, prompt As Pointer, promptLen As Lo
   ' --- assemble the head: GENT <max_new>[sampling][ clip=1] <nbytes>[spans] ---
   Dim samLen As Long = 0
   If Not IsNull(opts.samplingWords) Then
-    samLen = strlen(opts.samplingWords)
+    samLen = Long(StrLen(opts.samplingWords))
   End If
   Dim spanLen As Long = EngSpanWordsLen(opts)
   Dim headLen As Long = 5 + Long(EngNumLen(opts.maxNew)) + samLen
@@ -1429,14 +1400,7 @@ Private Function EngRunEx(opts As EngGenOpts, prompt As Pointer, promptLen As Lo
   End If
 
   SpinLockAcquire(ByRef g_wlock)
-  Dim off As Long = 0
-  While off < headLen + promptLen Do
-    Dim w As Long = write(g_toEngW, PtrAdd(msg, off), headLen + promptLen - off)
-    If w <= 0 Then
-      Break
-    End If
-    off = off + w
-  End While
+  IoFdWriteAll(g_toEngW, msg, headLen + promptLen)
   SpinLockRelease(ByRef g_wlock)
   Free(msg)
 
@@ -1465,9 +1429,9 @@ Private Function EngWaitDone(pumpCb As FuncPtr(arg As Pointer) As Integer, pumpA
       Return rc
     End If
     If IsNull(pumpCb) Then
-      usleep(500)
+      TimeSleepUs(500)
     Else
-      usleep(tickUs)
+      TimeSleepUs(tickUs)
       ticks = ticks + 1
       pumpCb(pumpArg)
     End If
@@ -1617,14 +1581,7 @@ Public Function EngRegisterPrompt(opts As EngGenOpts, prompt As Pointer, promptL
   g_regErr = 0
   SpinLockRelease(ByRef g_regLock)
   SpinLockAcquire(ByRef g_wlock)
-  Dim off As Long = 0
-  While off < headLen + promptLen Do
-    Dim w As Long = write(g_toEngW, PtrAdd(msg, off), headLen + promptLen - off)
-    If w <= 0 Then
-      Break
-    End If
-    off = off + w
-  End While
+  IoFdWriteAll(g_toEngW, msg, headLen + promptLen)
   SpinLockRelease(ByRef g_wlock)
   ' poll for the answer
   Dim t0 As Long = EngNowMs()
@@ -1648,7 +1605,7 @@ Public Function EngRegisterPrompt(opts As EngGenOpts, prompt As Pointer, promptL
     If (EngNowMs() - t0) > ENG_REG_TIMEOUT_MS Then
       Break
     End If
-    usleep(2000)
+    TimeSleepUs(2000)
   End While
   ' a timeout disarms the wait; the reader then mirrors a late answer to
   ' the engine log instead of parking on it
@@ -1683,7 +1640,7 @@ Public Function EngGenerateIds(opts As EngIdOpts, cb As FuncPtr(kind As Integer,
   ' assemble the line
   Dim samLen As Long = 0
   If Not IsNull(opts.samplingWords) Then
-    samLen = strlen(opts.samplingWords)
+    samLen = Long(StrLen(opts.samplingWords))
   End If
   Dim gpLen As Long = 0
   If opts.gprompt > 0 Then
@@ -1755,14 +1712,7 @@ Public Function EngGenerateIds(opts As EngIdOpts, cb As FuncPtr(kind As Integer,
   msg(pos) = 10
   pos = pos + 1
   SpinLockAcquire(ByRef g_wlock)
-  Dim off As Long = 0
-  While off < pos Do
-    Dim w As Long = write(g_toEngW, PtrAdd(msg, off), pos - off)
-    If w <= 0 Then
-      Break
-    End If
-    off = off + w
-  End While
+  IoFdWriteAll(g_toEngW, msg, pos)
   SpinLockRelease(ByRef g_wlock)
   Free(msg)
   Return EngWaitDone(pumpCb, pumpArg)
@@ -1791,14 +1741,7 @@ Public Function EngFreePrompt(handle As Long) As Integer
   Dim np As Long = EngPutNum(AddressOf(buf(0)), 6, handle)
   buf(np) = 10
   SpinLockAcquire(ByRef g_wlock)
-  Dim off As Long = 0
-  While off <= np Do
-    Dim w As Long = write(g_toEngW, PtrAdd(AddressOf(buf(0)), off), np + 1 - off)
-    If w <= 0 Then
-      Break
-    End If
-    off = off + w
-  End While
+  IoFdWriteAll(g_toEngW, AddressOf(buf(0)), np + 1)
   SpinLockRelease(ByRef g_wlock)
   Return 0
 End Function
@@ -1881,10 +1824,10 @@ Public Function EngInfoGet(key As Pointer) As Pointer
   End If
   SpinLockAcquire(ByRef g_lock)
   Dim out As Pointer = 0
-  Dim kl As Long = strlen(key)
+  Dim kl As Long = Long(StrLen(key))
   Dim i As Integer = 0
   While i < g_infoN Do
-    If Integer(strlen(g_infoKey(i))) = Integer(kl) Then
+    If StrLen(g_infoKey(i)) = Integer(kl) Then
       If EngMemEqN(g_infoKey(i), key, kl) Then
         out = g_infoVal(i)
       End If

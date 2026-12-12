@@ -13,8 +13,6 @@
 Include "chat.vb"
 Include "../../verbose-lang/tests/harness.vb"
 
-Declare Function setenv(name As Pointer, value As Pointer, overwrite As Integer) As Integer
-Declare Function unsetenv(name As Pointer) As Integer
 
 Private Static g_packPath As Pointer = "/tmp/vb_guards_test.basalt"
 Private Static g_mockPath As Pointer = "tests/mock/mock_engine"
@@ -100,7 +98,7 @@ Private Function TSetup() As Integer
   End If
   ChatInit()
   ' the mock echoes the GEN-id wire (M3 assertions read it back)
-  setenv("MOCK_ECHO_GENT", "1", 1)
+  SetEnv("MOCK_ECHO_GENT", "1", True)
   Dim argv(2) As Pointer
   argv(0) = g_mockPath
   argv(1) = 0
@@ -112,7 +110,7 @@ End Function
 
 Private Sub TEnd()
   EngQuit()
-  unsetenv("MOCK_ECHO_GENT")
+  UnsetEnv("MOCK_ECHO_GENT")
 End Sub
 
 ' needle in buf[0..len): offset or -1.

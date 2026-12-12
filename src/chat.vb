@@ -48,8 +48,9 @@ Include "tokenizer.vb"
 Include "sync.vb"
 Include "time.vb"
 Include "env.vb"
-' open/read/write come from engine.vb's declares (real libc names, no shims);
-' time comes from std/time.vb; the environment from std/env.vb.
+Include "io.vb"
+' fd-level I/O (IoFd*) comes from std/io.vb — engine.vb's raw declares are
+' gone with the std migration; time from std/time.vb; env from std/env.vb.
 
 Public Static CHAT_OK As Integer = 0
 
@@ -326,7 +327,7 @@ Public Sub VbJournalInit()
   End If
   g_sjPath = home & "/.cache/verbose-basalt/serve.log"
   ' O_WRONLY|O_CREAT|O_APPEND, mode 0644
-  g_sjFd = open(g_sjPath, 1 Or 64 Or 1024, 420)
+  g_sjFd = IoFdOpen(g_sjPath, IoO_WRONLY Or IoO_CREAT Or IoO_APPEND, 420)
   If g_sjFd < 0 Then
     g_sjFd = -1
   End If
@@ -372,15 +373,10 @@ Private Sub VbJournalLine(body As Pointer)
   line(p) = 10
   p = p + 1
   If g_sjFd >= 0 Then
-    Dim w As Long = write(g_sjFd, AddressOf(line(0)), p)
-    If w < 0 Then
-      w = 0
-    End If
+    IoFdWriteAll(g_sjFd, AddressOf(line(0)), p)
   End If
-  Dim w2 As Long = write(1, AddressOf(line(0)), p)
-  If w2 < 0 Then
-    w2 = 0
-  End If
+  ' stdout: a lost line is not worth a retry (parity with the raw write)
+  IoFdWriteAll(1, AddressOf(line(0)), p)
 End Sub
 
 ' The breakers' log line, python's shape: "thinking <reason>, ending it".
@@ -681,15 +677,15 @@ Private Function ChatRandHex(ByRef a As Arena, n As Integer) As Pointer
     Return 0
   End If
   Dim raw(16) As Byte
-  Dim fd As Integer = open("/dev/urandom", 0, 0)
+  Dim fd As Integer = IoFdOpen("/dev/urandom", IoO_RDONLY, 0)
   Dim have As Long = 0
   If fd >= 0 Then
     Dim want As Long = Long((n + 1) / 2)
     If want > 16 Then
       want = 16
     End If
-    have = read(fd, AddressOf(raw(0)), want)
-    close(fd)
+    have = IoFdRead(fd, AddressOf(raw(0)), want)
+    IoFdClose(fd)
   End If
   If have < 0 Then
     have = 0
@@ -758,10 +754,9 @@ Private Function ChatLongStr(ByRef a As Arena, v As Long) As Pointer
   Return buf
 End Function
 
-' The unix timestamp as a Long.
+' The unix timestamp as a Long (std/time.vb's TimeNow).
 Private Function ChatNow() As Long
-  Dim tv(16) As Byte
-  Return time(AddressOf(tv(0)))
+  Return TimeNow()
 End Function
 
 ' =============================================================================

@@ -13,7 +13,7 @@ test: $(MOCK)
 
 # The mock engine binary the suite drives (protocol stand-in, no GPU).
 $(MOCK): tests/mock/mock_engine.vb
-	$(VERBOSE) $< -o $@
+	$(VERBOSE) $< $(INCS) -o $@
 
 build:
 	$(VERBOSE) src/main.vb $(INCS) --no-run -o verbose-basalt.tmp

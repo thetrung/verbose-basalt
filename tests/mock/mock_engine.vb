@@ -23,20 +23,18 @@
 '   STOP:      ends the active decode early (no reply line of its own).
 '   QUIT:      exits 0.
 '
-' ALL stdout goes through write(1, ...) — stdio buffering would stall the
+' ALL stdout goes through IoFdWriteAll(1, ...) — stdio buffering would stall the
 ' parent's line reader on a pipe.
 
-Declare Function read(fd As Integer, buf As Pointer, count As Long) As Long
-Declare Function write(fd As Integer, buf As Pointer, count As Long) As Long
-Declare Function poll(fds As Pointer, nfds As Integer, timeoutMs As Integer) As Integer
-Declare Function usleep(usec As Long) As Integer
-Declare Function open(path As Pointer, flags As Integer, mode As Integer) As Integer
-Declare Function close(fd As Integer) As Integer
-Declare Function _exit(code As Integer) As Integer
-Declare Function getenv(name As Pointer) As Pointer
-Declare Function strlen(s As Pointer) As Long
-Declare Function kill(pid As Integer, sig As Integer) As Integer
-Declare Function getpid() As Integer
+' No raw libc FFI (the std migration): fd-level I/O + poll from std/io.vb,
+' sleeps from std/time.vb, env from std/env.vb, _exit/kill from
+' std/process.vb, string lengths from std/strings.vb. The makefile passes
+' $(INCS) to this recipe so the bare-name Includes resolve.
+Include "io.vb"
+Include "time.vb"
+Include "env.vb"
+Include "process.vb"
+Include "strings.vb"
 
 ' Last received GENT prompt (static so the scan helper can see it).
 Private Static g_prompt(65536) As Byte
@@ -77,7 +75,7 @@ Private Static g_genIdSamLen As Long = 0
 ' whose cap is the context room itself).
 Private Static g_overflowAbove As Long = 1000
 
-' --- low-level output (all stdout goes through write(1, ...); every line
+' --- low-level output (all stdout goes through IoFdWriteAll(1, ...); every line
 ' carries its LF — the parent's reader waits for one) ---
 
 ' Copy a NUL-terminated string at buf[pos]; return the new pos.
@@ -114,16 +112,10 @@ Private Function MockPutNum(buf As Pointer, pos As Long, v As Long) As Long
   Return pos + Long(count)
 End Function
 
-' Flush buf[0..pos) to stdout.
+' Flush buf[0..pos) to stdout — IoFdWriteAll carries the partial-write
+' loop (a failed write returns early, exactly as the old loop did).
 Private Sub MockFlush(buf As Pointer, pos As Long)
-  Dim off As Long = 0
-  While off < pos Do
-    Dim w As Long = write(1, PtrAdd(buf, off), pos - off)
-    If w <= 0 Then
-      Return
-    End If
-    off = off + w
-  End While
+  IoFdWriteAll(1, buf, pos)
 End Sub
 
 ' Write one NUL-terminated line (LF appended) to stdout.
@@ -148,7 +140,7 @@ End Sub
 Private Function MockReadLine(fd As Integer, buf As Pointer, cap As Long) As Long
   Dim used As Long = 0
   While used < cap Do
-    Dim n As Long = read(fd, PtrAdd(buf, used), 1)
+    Dim n As Long = IoFdRead(fd, PtrAdd(buf, used), 1)
     If n <= 0 Then
       Return -1
     End If
@@ -164,7 +156,7 @@ End Function
 Private Sub MockReadExact(fd As Integer, buf As Pointer, n As Long)
   Dim got As Long = 0
   While got < n Do
-    Dim r As Long = read(fd, PtrAdd(buf, got), n - got)
+    Dim r As Long = IoFdRead(fd, PtrAdd(buf, got), n - got)
     If r <= 0 Then
       Return
     End If
@@ -175,10 +167,8 @@ End Sub
 ' Is stdin readable right now (poll-0)? Used between tokens for STOP/QUIT.
 Private Function MockStdinReady() As Boolean
   Dim pf(8) As Byte
-  PtrWrite(AddressOf(pf(0)), Integer, 0)
-  pf(4) = 1
-  pf(5) = 0
-  Return poll(AddressOf(pf(0)), 1, 0) > 0
+  IoPollSet(AddressOf(pf(0)), 0, 0, IoPollIn)
+  Return IoPollWait(AddressOf(pf(0)), 1, 0) > 0
 End Function
 
 ' --- line parsing helpers ---
@@ -232,7 +222,7 @@ End Function
 
 ' Does the last received prompt (g_prompt[0..g_promptLen)) contain needle?
 Private Function MockPromptFind(needle As Pointer) As Boolean
-  Dim nlen As Long = strlen(needle)
+  Dim nlen As Long = Long(StrLen(needle))
   If nlen <= 0 Then
     Return False
   End If
@@ -602,7 +592,7 @@ Private Sub MockNoteGenId(maxNewG As Long, handleG As Long)
 End Sub
 
 Private Sub MockEchoGenId()
-  Dim envE As Pointer = getenv("MOCK_ECHO_GENT")
+  Dim envE As Pointer = GetEnv("MOCK_ECHO_GENT")
   If (IsNull(envE)) Or (envE(0) = 0) Then
     Return
   End If
@@ -634,7 +624,7 @@ End Sub
 ' then observable from the parent (EngInfoGet), so a test can assert the
 ' exact GENT the serve layer built.
 Private Sub MockEchoGent()
-  Dim envE As Pointer = getenv("MOCK_ECHO_GENT")
+  Dim envE As Pointer = GetEnv("MOCK_ECHO_GENT")
   If (IsNull(envE)) Or (envE(0) = 0) Then
     Return
   End If
@@ -697,21 +687,21 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
     End If
   End If
   ' --- startup: one stderr line, then INFO + READY (skippable) ---
-  Dim sefd As Integer = open("/dev/stderr", 1, 0)
+  Dim sefd As Integer = IoFdOpen("/dev/stderr", IoO_WRONLY, 0)
   If sefd >= 0 Then
-    write(sefd, "mock engine up", 14)  ' 14 chars — no NUL terminator leak
+    IoFdWriteAll(sefd, "mock engine up", 14)  ' 14 chars — no NUL terminator leak
     Dim nlbuf(8) As Byte
     nlbuf(0) = 10
-    write(sefd, AddressOf(nlbuf(0)), 1)
-    close(sefd)
+    IoFdWriteAll(sefd, AddressOf(nlbuf(0)), 1)
+    IoFdClose(sefd)
   End If
-  Dim envNo As Pointer = getenv("MOCK_NO_READY")
+  Dim envNo As Pointer = GetEnv("MOCK_NO_READY")
   If (IsNull(envNo)) Or (envNo(0) = 0) Then
     MockOut("INFO mock=1 text_prompt=1 engine=mock-0.1")
     MockOut("READY 4096")
   End If
   ' the overflow threshold, when the test raises it
-  Dim envOa As Pointer = getenv("MOCK_OVERFLOW_ABOVE")
+  Dim envOa As Pointer = GetEnv("MOCK_OVERFLOW_ABOVE")
   If Not IsNull(envOa) Then
     Dim v As Long = 0
     Dim has As Integer = 0
@@ -771,7 +761,7 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
             If dchunk > 4096 Then
               dchunk = 4096
             End If
-            Dim dr As Long = read(0, AddressOf(drainBuf(0)), dchunk)
+            Dim dr As Long = IoFdRead(0, AddressOf(drainBuf(0)), dchunk)
             If dr <= 0 Then
               Break
             End If
@@ -805,10 +795,10 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
           ' across restarts — env flags cannot be): "CRASHME" in the prompt
           ' SIGKILLs this process after PT/PP; "HANGME" goes silent 10 s.
           If MockPromptFind("CRASHME") Then
-            kill(getpid(), 9)
+            kill(ProcGetPid(), 9)
           End If
           If MockPromptFind("HANGME") Then
-            usleep(10000000)
+            TimeSleepUs(10000000)
           End If
           ' Decode: min(max_new, 5) tokens by default — or the scripted
           ' ids when the prompt carried a MOCKTOK list — 20 ms apart,
@@ -829,7 +819,7 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
           End If
           While (ti < limit) And (stopNow = 0) Do
             If ti > 0 Then
-              usleep(20000)
+              TimeSleepUs(20000)
             End If
             If MockStdinReady() Then
               Dim cl As Long = MockReadLine(0, AddressOf(line(0)), 8192)
@@ -892,7 +882,7 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
             If dpc > 4096 Then
               dpc = 4096
             End If
-            Dim drp As Long = read(0, AddressOf(drainPBuf(0)), dpc)
+            Dim drp As Long = IoFdRead(0, AddressOf(drainPBuf(0)), dpc)
             If drp <= 0 Then
               Break
             End If
@@ -1037,7 +1027,7 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
                 End If
                 While (tiG < limitG) And (stopG = 0) Do
                   If tiG > 0 Then
-                    usleep(20000)
+                    TimeSleepUs(20000)
                   End If
                   If MockStdinReady() Then
                     Dim clG As Long = MockReadLine(0, AddressOf(line(0)), 8192)
