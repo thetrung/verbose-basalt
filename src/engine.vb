@@ -27,8 +27,9 @@ Include "threads.vb"   ' ThreadSpawn/ThreadJoin — no more per-repo pthread FFI
 
 ' Library version marker: 0 = skeleton, 1 = P0.2 M1 (engine supervisor core),
 ' 2 = P0.2 M2 (crash detection, restart policy, silence watchdog),
-' 3 = P0.3 (config parsing, engine argv, --list-flags validation).
-Public Static BASALT_SERVE_VERSION As Long = 3
+' 3 = P0.3 (config parsing, engine argv, --list-flags validation),
+' 4 = P0.5 M2 (EngGenerateEx: sampling words, clip, plain/cut byte spans).
+Public Static BASALT_SERVE_VERSION As Long = 4
 
 ' Extra libc FFI (real symbols; duplicate Declare across units is legal).
 Declare Function read(fd As Integer, buf As Pointer, count As Long) As Long
@@ -1131,12 +1132,89 @@ Public Sub EngStopRequest()
   EngSendCtrl("STOP")
 End Sub
 
-' Run one solo-text request: write "GENT <max_new> <nbytes>\n" + prompt,
-' then block until DONE/ERR/engine-EOF. cb fires per reply line (whole line,
-' zero-copy, valid during the callback only; it must not call Eng* APIs).
-' Returns ENG_GEN_DONE / ENG_GEN_FAILED / ENG_GEN_EOF / ENG_GEN_NOT_READY /
-' ENG_GEN_BUSY.
-Public Function EngGenerate(maxNew As Long, prompt As Pointer, promptLen As Long, cb As FuncPtr(kind As Integer, data As Pointer, dataLen As Long) As Integer) As Integer
+' =============================================================================
+' EngGenerateEx — the full GENT line (P0.5 M2)
+' =============================================================================
+'
+' The wire (Forks/basalt/serve/engine/process.py _generate_once +
+' serve/prompt.py header_words):
+'
+'   GENT <max_new>[ k=v ...][ clip=1] <nbytes>[ plain=a:b,...][ cut=c,...]\n<body>
+'
+' - sampling words: each " k=v" with a LEADING space, pre-formatted by the
+'   caller (engine.vb stays free of string formatting; the serve layer
+'   renders the doubles the way Python's sampling_keys does).
+' - clip: 1 sends the " clip=1" word (the engine may clip the prompt to the
+'   context room instead of refusing it).
+' - plain/cut: BYTE offsets into the UTF-8 body. plain = the a:b spans whose
+'   text the engine must treat as opaque (never re-tokenized), cut = the
+'   offsets where the tokenizer restarts. CQ4RenderSpans emits exactly
+'   these (Integer pools); the arrays may be null when the counts are 0.
+
+Public Structure EngGenOpts
+  Dim maxNew As Long             ' the answer cap
+  Dim samplingWords As Pointer   ' " k=v k=v ..." (leading space) or 0/empty
+  Dim clip As Integer            ' 1: send " clip=1"
+  Dim plainStarts As Pointer     ' Integer[] (or 0 when plainCount = 0)
+  Dim plainEnds As Pointer
+  Dim plainCount As Integer
+  Dim cuts As Pointer            ' Integer[] (or 0 when cutCount = 0)
+  Dim cutCount As Integer
+End Structure
+
+' The decimal digit count of a non-negative Long (0 counts as one digit).
+Private Function EngNumLen(v As Long) As Integer
+  If v <= 0 Then
+    Return 1
+  End If
+  Dim n As Integer = 0
+  Dim w As Long = v
+  While w > 0 Do
+    n = n + 1
+    w = w / 10
+  End While
+  Return n
+End Function
+
+' Read element i of an Integer array passed as a Pointer.
+Private Function EngIntAt(arr As Pointer, i As Integer) As Integer
+  Return PtrRead(PtrAdd(arr, Long(i) * Long(SizeOf(Integer))), Integer)
+End Function
+
+' The plain/cut words' byte length (0 when there are none):
+'   " plain=" + a:b joined by ","   +   " cut=" + c joined by ","
+Private Function EngSpanWordsLen(opts As EngGenOpts) As Long
+  Dim total As Long = 0
+  If opts.plainCount > 0 Then
+    total = total + 7  ' " plain="
+    Dim i As Integer = 0
+    While i < opts.plainCount Do
+      total = total + Long(EngNumLen(EngIntAt(opts.plainStarts, i)))
+      total = total + 1  ' ":"
+      total = total + Long(EngNumLen(EngIntAt(opts.plainEnds, i)))
+      If i < opts.plainCount - 1 Then
+        total = total + 1  ' ","
+      End If
+      i = i + 1
+    End While
+  End If
+  If opts.cutCount > 0 Then
+    total = total + 5  ' " cut="
+    Dim j As Integer = 0
+    While j < opts.cutCount Do
+      total = total + Long(EngNumLen(EngIntAt(opts.cuts, j)))
+      If j < opts.cutCount - 1 Then
+        total = total + 1  ' ","
+      End If
+      j = j + 1
+    End While
+  End If
+  Return total
+End Function
+
+' Run one solo-text request with the full GENT line; then block until
+' DONE/ERR/engine-EOF, exactly like EngGenerate. Returns the same codes.
+Public Function EngGenerateEx(opts As EngGenOpts, prompt As Pointer, promptLen As Long, cb As FuncPtr(kind As Integer, data As Pointer, dataLen As Long) As Integer) As Integer
   SpinLockAcquire(ByRef g_lock)
   If g_ready = 0 Then
     SpinLockRelease(ByRef g_lock)
@@ -1152,13 +1230,24 @@ Public Function EngGenerate(maxNew As Long, prompt As Pointer, promptLen As Long
   g_reqCb = cb
   SpinLockRelease(ByRef g_lock)
 
-  ' Assemble "GENT <max_new> <nbytes>\n" + prompt into one buffer.
+  ' --- assemble the head: GENT <max_new>[sampling][ clip=1] <nbytes>[spans] ---
+  Dim samLen As Long = 0
+  If Not IsNull(opts.samplingWords) Then
+    samLen = strlen(opts.samplingWords)
+  End If
+  Dim spanLen As Long = EngSpanWordsLen(opts)
+  Dim headLen As Long = 5 + Long(EngNumLen(opts.maxNew)) + samLen
+  If opts.clip <> 0 Then
+    headLen = headLen + 7  ' " clip=1"
+  End If
+  headLen = headLen + 1 + Long(EngNumLen(promptLen)) + spanLen + 1  ' space, nbytes, LF
+
   Dim numBuf(24) As Byte
   Dim lenBuf(24) As Byte
-  Dim numPos As Long = EngPutNum(AddressOf(numBuf(0)), 0, maxNew)
+  Dim numPos As Long = EngPutNum(AddressOf(numBuf(0)), 0, opts.maxNew)
   Dim lenPos As Long = EngPutNum(AddressOf(lenBuf(0)), 0, promptLen)
-  Dim headLen As Long = 5 + numPos + 1 + lenPos + 1
-  Dim msg As Pointer = Malloc(headLen + promptLen)
+
+  Dim msg As Pointer = Malloc(headLen + promptLen + 1)
   If IsNull(msg) Then
     SpinLockAcquire(ByRef g_lock)
     g_reqActive = 0
@@ -1167,6 +1256,7 @@ Public Function EngGenerate(maxNew As Long, prompt As Pointer, promptLen As Long
     Return ENG_GEN_NOT_READY
   End If
   Dim pos As Long = 0
+  ' "GENT "
   msg(pos) = 71
   msg(pos + 1) = 69
   msg(pos + 2) = 78
@@ -1175,10 +1265,68 @@ Public Function EngGenerate(maxNew As Long, prompt As Pointer, promptLen As Long
   pos = pos + 5
   EngCopyBytes(PtrAdd(msg, pos), AddressOf(numBuf(0)), numPos)
   pos = pos + numPos
-  msg(pos) = 32
+  If samLen > 0 Then
+    EngCopyBytes(PtrAdd(msg, pos), opts.samplingWords, samLen)
+    pos = pos + samLen
+  End If
+  If opts.clip <> 0 Then
+    ' " clip=1"
+    msg(pos) = 32
+    msg(pos + 1) = 99
+    msg(pos + 2) = 108
+    msg(pos + 3) = 105
+    msg(pos + 4) = 112
+    msg(pos + 5) = 61
+    msg(pos + 6) = 49
+    pos = pos + 7
+  End If
+  msg(pos) = 32  ' the space before nbytes (Python's f-string separator)
   pos = pos + 1
   EngCopyBytes(PtrAdd(msg, pos), AddressOf(lenBuf(0)), lenPos)
   pos = pos + lenPos
+  ' plain=a:b,... cut=c,...
+  If opts.plainCount > 0 Then
+    msg(pos) = 32
+    msg(pos + 1) = 112
+    msg(pos + 2) = 108
+    msg(pos + 3) = 97
+    msg(pos + 4) = 105
+    msg(pos + 5) = 110
+    msg(pos + 6) = 61
+    pos = pos + 7
+    Dim pi As Integer = 0
+    While pi < opts.plainCount Do
+      If pi > 0 Then
+        msg(pos) = 44  ' ","
+        pos = pos + 1
+      End If
+      Dim sp As Long = EngPutNum(PtrAdd(msg, pos), 0, Long(EngIntAt(opts.plainStarts, pi)))
+      pos = pos + sp
+      msg(pos) = 58  ' ":"
+      pos = pos + 1
+      Dim ep As Long = EngPutNum(PtrAdd(msg, pos), 0, Long(EngIntAt(opts.plainEnds, pi)))
+      pos = pos + ep
+      pi = pi + 1
+    End While
+  End If
+  If opts.cutCount > 0 Then
+    msg(pos) = 32
+    msg(pos + 1) = 99
+    msg(pos + 2) = 117
+    msg(pos + 3) = 116
+    msg(pos + 4) = 61
+    pos = pos + 5
+    Dim cj As Integer = 0
+    While cj < opts.cutCount Do
+      If cj > 0 Then
+        msg(pos) = 44  ' ","
+        pos = pos + 1
+      End If
+      Dim cp As Long = EngPutNum(PtrAdd(msg, pos), 0, Long(EngIntAt(opts.cuts, cj)))
+      pos = pos + cp
+      cj = cj + 1
+    End While
+  End If
   msg(pos) = 10
   pos = pos + 1
   If promptLen > 0 Then
@@ -1212,6 +1360,24 @@ Public Function EngGenerate(maxNew As Long, prompt As Pointer, promptLen As Long
     End If
     usleep(500)
   End While
+End Function
+
+' Run one solo-text request with the bare GENT line: write "GENT <max_new>
+' <nbytes>\n" + prompt, then block until DONE/ERR/engine-EOF. cb fires per
+' reply line (whole line, zero-copy, valid during the callback only; it must
+' not call Eng* APIs). Returns ENG_GEN_DONE / ENG_GEN_FAILED / ENG_GEN_EOF /
+' ENG_GEN_NOT_READY / ENG_GEN_BUSY.
+Public Function EngGenerate(maxNew As Long, prompt As Pointer, promptLen As Long, cb As FuncPtr(kind As Integer, data As Pointer, dataLen As Long) As Integer) As Integer
+  Dim opts As EngGenOpts
+  opts.maxNew = maxNew
+  opts.samplingWords = 0
+  opts.clip = 0
+  opts.plainStarts = 0
+  opts.plainEnds = 0
+  opts.plainCount = 0
+  opts.cuts = 0
+  opts.cutCount = 0
+  Return EngGenerateEx(opts, prompt, promptLen, cb)
 End Function
 
 ' =============================================================================

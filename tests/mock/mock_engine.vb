@@ -255,6 +255,189 @@ Private Function MockIsStop(line As Pointer) As Boolean
   Return (line(0) = 83) And (line(1) = 84) And (line(2) = 79) And (line(3) = 80) And (line(4) = 0)
 End Function
 
+' --- GENT line parsing (M2: the full wire) ---
+'
+'   GENT <max_new>[ k=v ...][ clip=1] <nbytes>[ plain=a:b,...][ cut=c,...]
+'
+' Tokenizing by spaces: token 1 is max_new; words containing "=" are option
+' words (k=v, clip=1, plain=..., cut=...); the first bare number word from
+' index 2 on is nbytes (clip=1 and every sampling word carry an "=", so a
+' bare number can only be the byte count).
+
+Private Function MockIsDigit(c As Integer) As Boolean
+  Return (c >= 48) And (c <= 57)
+End Function
+
+' Parse the decimal number at s (NUL-terminated); -1 when it is not one.
+Private Function MockParseNum(s As Pointer) As Long
+  If s(0) = 0 Then
+    Return -1
+  End If
+  Dim i As Long = 0
+  Dim v As Long = 0
+  While s(i) <> 0 Do
+    If Not MockIsDigit(s(i)) Then
+      Return -1
+    End If
+    v = v * 10 + Long(s(i) - 48)
+    i = i + 1
+  End While
+  Return v
+End Function
+
+' Does the NUL-terminated word contain "="?
+Private Function MockHasEq(s As Pointer) As Boolean
+  Dim i As Long = 0
+  While s(i) <> 0 Do
+    If s(i) = 61 Then
+      Return True
+    End If
+    i = i + 1
+  End While
+  Return False
+End Function
+
+' Copy n bytes from src into dst (bounded), NUL-terminated.
+Private Function MockCopyWord(dst As Pointer, src As Pointer, n As Long, cap As Long) As Long
+  Dim i As Long = 0
+  While (i < n) And (i < cap - 1) Do
+    dst(i) = src(i)
+    i = i + 1
+  End While
+  dst(i) = 0
+  Return i
+End Function
+
+' Parsed GENT facts (filled by MockParseGent; the echo mode reports them).
+Private Static g_gentMaxNew As Long = -1
+Private Static g_gentNbytes As Long = -1
+Private Static g_gentClip As Integer = 0
+Private Static g_gentOptN As Integer = 0        ' k=v + clip + plain + cut words
+Private Static g_gentPlain As Pointer = 0       ' the raw plain word or 0
+Private Static g_gentCut As Pointer = 0         ' the raw cut word or 0
+Private Static g_gentPlainBuf(256) As Byte
+Private Static g_gentCutBuf(256) As Byte
+
+' Split the GENT line into its facts. line is NUL-terminated.
+Private Sub MockParseGent(line As Pointer)
+  g_gentMaxNew = -1
+  g_gentNbytes = -1
+  g_gentClip = 0
+  g_gentOptN = 0
+  g_gentPlain = 0
+  g_gentCut = 0
+  ' walk space-separated tokens
+  Dim i As Long = 0
+  Dim tokStart As Long = 0
+  Dim tokIdx As Integer = 0
+  While True Do
+    Dim c As Integer = line(i)
+    If (c = 32) Or (c = 0) Then
+      ' token line[tokStart..i) complete
+      Dim tlen As Long = i - tokStart
+      If tlen > 0 Then
+        Dim word(600) As Byte
+        MockCopyWord(AddressOf(word(0)), PtrAdd(line, tokStart), tlen, 600)
+        If tokIdx = 1 Then
+          g_gentMaxNew = MockParseNum(AddressOf(word(0)))
+        Else
+          If MockHasEq(AddressOf(word(0))) Then
+            g_gentOptN = g_gentOptN + 1
+            If MockStrEq(AddressOf(word(0)), "clip=1") Then
+              g_gentClip = 1
+            End If
+            If MockStrPrefix(AddressOf(word(0)), "plain=") Then
+              MockCopyWord(AddressOf(g_gentPlainBuf(0)), PtrAdd(line, tokStart), tlen, 256)
+              g_gentPlain = AddressOf(g_gentPlainBuf(0))
+            End If
+            If MockStrPrefix(AddressOf(word(0)), "cut=") Then
+              MockCopyWord(AddressOf(g_gentCutBuf(0)), PtrAdd(line, tokStart), tlen, 256)
+              g_gentCut = AddressOf(g_gentCutBuf(0))
+            End If
+          Else
+            If g_gentNbytes < 0 Then
+              g_gentNbytes = MockParseNum(AddressOf(word(0)))
+            End If
+          End If
+        End If
+        tokIdx = tokIdx + 1
+      End If
+      If c = 0 Then
+        Break
+      End If
+      tokStart = i + 1
+    End If
+    i = i + 1
+  End While
+End Sub
+
+' Does the NUL-terminated s start with the NUL-terminated prefix?
+Private Function MockStrPrefix(s As Pointer, prefix As Pointer) As Boolean
+  Dim i As Long = 0
+  While prefix(i) <> 0 Do
+    If s(i) <> prefix(i) Then
+      Return False
+    End If
+    i = i + 1
+  End While
+  Return True
+End Function
+
+' Byte-compare two NUL-terminated strings.
+Private Function MockStrEq(a As Pointer, b As Pointer) As Boolean
+  Dim i As Long = 0
+  While True Do
+    If a(i) <> b(i) Then
+      Return False
+    End If
+    If a(i) = 0 Then
+      Return True
+    End If
+    i = i + 1
+  End While
+End Function
+
+' Echo the parsed GENT facts as INFO lines (MOCK_ECHO_GENT=1): the wire is
+' then observable from the parent (EngInfoGet), so a test can assert the
+' exact GENT the serve layer built.
+Private Sub MockEchoGent()
+  Dim envE As Pointer = getenv("MOCK_ECHO_GENT")
+  If (IsNull(envE)) Or (envE(0) = 0) Then
+    Return
+  End If
+  Dim buf(512) As Byte
+  Dim pos As Long = 0
+  pos = MockPutStr(AddressOf(buf(0)), pos, "INFO gent_maxnew=")
+  pos = MockPutNum(AddressOf(buf(0)), pos, g_gentMaxNew)
+  buf(pos) = 32
+  pos = pos + 1
+  pos = MockPutStr(AddressOf(buf(0)), pos, "gent_nbytes=")
+  pos = MockPutNum(AddressOf(buf(0)), pos, g_gentNbytes)
+  buf(pos) = 32
+  pos = pos + 1
+  pos = MockPutStr(AddressOf(buf(0)), pos, "gent_clip=")
+  pos = MockPutNum(AddressOf(buf(0)), pos, Long(g_gentClip))
+  buf(pos) = 32
+  pos = pos + 1
+  pos = MockPutStr(AddressOf(buf(0)), pos, "gent_opts=")
+  pos = MockPutNum(AddressOf(buf(0)), pos, Long(g_gentOptN))
+  If Not IsNull(g_gentPlain) Then
+    buf(pos) = 32
+    pos = pos + 1
+    pos = MockPutStr(AddressOf(buf(0)), pos, "gent_plain=")
+    pos = MockPutStr(AddressOf(buf(0)), pos, g_gentPlain)
+  End If
+  If Not IsNull(g_gentCut) Then
+    buf(pos) = 32
+    pos = pos + 1
+    pos = MockPutStr(AddressOf(buf(0)), pos, "gent_cut=")
+    pos = MockPutStr(AddressOf(buf(0)), pos, g_gentCut)
+  End If
+  buf(pos) = 10
+  pos = pos + 1
+  MockFlush(AddressOf(buf(0)), pos)
+End Sub
+
 Public Function main(argc As Integer, argv() As Pointer) As Integer
   ' --list-flags: answer with the flags this stand-in accepts (what the
   ' config validator tests drive), then exit before the protocol loop.
@@ -292,10 +475,10 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
   End If
 
   ' --- control loop ---
-  Dim line(512) As Byte
+  Dim line(8192) As Byte
   Dim out(512) As Byte
   While True Do
-    Dim ll As Long = MockReadLine(0, AddressOf(line(0)), 512)
+    Dim ll As Long = MockReadLine(0, AddressOf(line(0)), 8192)
     If ll < 0 Then
       _exit(0)
     End If
@@ -308,9 +491,15 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
       ' nothing to answer
     Else
       If (line(0) = 71) And (line(1) = 69) And (line(2) = 78) And (line(3) = 84) Then
-        ' GENT: "GENT <max_new> [k=v ...] <nbytes>" + raw prompt bytes.
-        Dim maxNew As Long = MockFirstNum(PtrAdd(AddressOf(line(0)), 5))
-        Dim nbytes As Long = MockLastNum(AddressOf(line(0)))
+        ' GENT: the full wire (M2): "GENT <max_new>[ k=v ...][ clip=1]
+        ' <nbytes>[ plain=...][ cut=...]" + raw prompt bytes.
+        MockParseGent(AddressOf(line(0)))
+        MockEchoGent()
+        Dim maxNew As Long = g_gentMaxNew
+        Dim nbytes As Long = g_gentNbytes
+        If maxNew < 0 Then
+          maxNew = 0
+        End If
         If nbytes < 0 Then
           nbytes = 0
         End If
@@ -363,7 +552,7 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
               usleep(20000)
             End If
             If MockStdinReady() Then
-              Dim cl As Long = MockReadLine(0, AddressOf(line(0)), 512)
+              Dim cl As Long = MockReadLine(0, AddressOf(line(0)), 8192)
               If cl < 0 Then
                 _exit(0)
               End If
@@ -385,10 +574,15 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
             End If
             ti = ti + 1
           End While
+          ' DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish>
+          ' (Python's _parse_done field order; the mock's prompt "tokens"
+          ' are its body bytes — it does not tokenize).
           Dim dpos As Long = 0
           dpos = MockPutStr(AddressOf(out(0)), dpos, "DONE ")
           dpos = MockPutNum(AddressOf(out(0)), dpos, count)
-          dpos = MockPutStr(AddressOf(out(0)), dpos, " 0 3")
+          dpos = MockPutStr(AddressOf(out(0)), dpos, " ")
+          dpos = MockPutNum(AddressOf(out(0)), dpos, nbytes)
+          dpos = MockPutStr(AddressOf(out(0)), dpos, " 0 0 stop")
           out(dpos) = 10
           MockFlush(AddressOf(out(0)), dpos + 1)
         End If

@@ -126,6 +126,36 @@ Test "engine: GENT request — PT/PP/T events + DONE, twice in a row"
   Assert EngQuit() = 0
 End Test
 
+Test "engine: EngGenerateEx — sampling words, clip, plain/cut spans on the wire"
+  Assert setenv("MOCK_ECHO_GENT", "1", 1) = 0
+  Assert TStartMock(5000) = ENG_OK
+  TResetEvents()
+  Dim plainA(2) As Integer = (0, 5)
+  Dim plainB(2) As Integer = (5, 12)
+  Dim cutA(1) As Integer = (5)
+  Dim opts As EngGenOpts
+  opts.maxNew = 64
+  opts.samplingWords = " temperature=0.7 top_p=0.9"
+  opts.clip = 1
+  opts.plainStarts = AddressOf(plainA(0))
+  opts.plainEnds = AddressOf(plainB(0))
+  opts.plainCount = 2
+  opts.cuts = AddressOf(cutA(0))
+  opts.cutCount = 1
+  Dim rc2 As Integer = EngGenerateEx(opts, "hello world!", 12, AddressOf(TCallback))
+  Assert rc2 = ENG_GEN_DONE
+  Assert g_tokCount = 5
+  ' The mock echoed the parsed wire back as INFO facts.
+  Assert strcmp(EngInfoGet("gent_maxnew"), "64") = 0
+  Assert strcmp(EngInfoGet("gent_nbytes"), "12") = 0
+  Assert strcmp(EngInfoGet("gent_clip"), "1") = 0
+  Assert strcmp(EngInfoGet("gent_opts"), "5") = 0
+  Assert strcmp(EngInfoGet("gent_plain"), "plain=0:5,5:12") = 0
+  Assert strcmp(EngInfoGet("gent_cut"), "cut=5") = 0
+  Assert EngQuit() = 0
+  Assert unsetenv("MOCK_ECHO_GENT") = 0
+End Test
+
 Test "engine: ERR line fails the request; engine stays usable"
   Assert TStartMock(5000) = ENG_OK
   If Not IsNull(g_errLine) Then
