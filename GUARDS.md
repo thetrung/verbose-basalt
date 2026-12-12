@@ -117,13 +117,28 @@ missing is the guard state, the clean-point APIs, the config knobs, and
   `reasoning_wrap_up` for the budget case; room checks
   (`wrap_up_fits`, WRAP_SOFT_MAX) and the soft-stop pacing.
 
-- **M4 — budget, answer room, reopen, phases.** `reasoning_budget` request
-  fields (openai_req.vb already parses `reasoning_budget`), `answer_budget`
-  + `answer_room` + the thought counter; `force_call_on_reopen` + the
-  forced-call opening + `one_call`; `reasoning_ban` via the bias key;
-  `thinking_temperature` phase sampling; the grammar guard; CLI flags
-  (`--thinking-loop-tokens` etc.) alongside the config keys; the batch
-  path guards.
+- **M4 — budget, answer room, reopen, phases.**
+  - **M4a — budget enforcement LANDED (interim).** chat.vb resolves each
+    request's thinking budget (python's reasoning_budget: the request's
+    field wins — reasoning_budget_tokens / thinking_budget_tokens /
+    llama.cpp's reasoning_budget / Anthropic's thinking.budget_tokens, a
+    whole float is its integer, an explicit non-positive opts out; the
+    config default fills in; answer_budget's room cap keeps the answer
+    its share — ANSWER_ROOM_MIN_CAP 32, ANSWER_RESERVE_MIN 512, a quarter
+    of the cap at most half), counts the post-feed reasoning tokens
+    (python's thought), and at the budget fires the M1 stop: log
+    "[server] thinking budget reached (N tokens), ending it", STOP,
+    think-close, finish "length". The knob: ChatSetThinkingBudget from
+    the config's reasoning-budget-tokens (32768 in the deployment's
+    basalt_config.json — the same file the python layer reads). Divergences
+    until M3: the fire is the circuit close, not python's wrap-up text +
+    continuation pass (the room cap therefore costs no wrap-up yet); the
+    room-cap log names "auto" (the answer-room knob itself is M4b).
+    Tests: the budget fires, the request field wins, zero is no cap.
+  - **M4b — still open:** `force_call_on_reopen` + the forced-call opening
+    + `one_call`; `reasoning_ban` via the bias key; `thinking_temperature`
+    phase sampling; the grammar guard; CLI flags alongside the config
+    keys; the batch (non-stream) path guards; the answer-room knob.
 
 ## Config surface (python parity)
 

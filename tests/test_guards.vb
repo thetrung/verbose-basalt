@@ -176,7 +176,9 @@ Private Static g_req(600) As Byte
 
 ' The request JSON over ids[0..count): {"messages": [{"role": "user",
 ' "content": "MOCKTOK i,i,..."}], "max_tokens": 100, "stream": true}.
-Private Function TBuildReq(ids As Pointer, count As Integer) As Pointer
+' extra (nullable) rides after "stream": true — a request field the test
+' needs (the budget tests use thinking.budget_tokens).
+Private Function TBuildReqX(ids As Pointer, count As Integer, extra As Pointer) As Pointer
   Dim sp As Integer = 0
   sp = TCopyAt(AddressOf(g_req(0)), sp, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK ")
   Dim i As Integer = 0
@@ -188,9 +190,18 @@ Private Function TBuildReq(ids As Pointer, count As Integer) As Pointer
     sp = TIdText(AddressOf(g_req(0)), sp, PtrRead(PtrAdd(ids, Long(i) * 8), Long))
     i = i + 1
   End While
-  sp = TCopyAt(AddressOf(g_req(0)), sp, "\"}], \"max_tokens\": 100, \"stream\": true}")
+  sp = TCopyAt(AddressOf(g_req(0)), sp, "\"}], \"max_tokens\": 100, \"stream\": true")
+  If Not IsNull(extra) Then
+    sp = TCopyAt(AddressOf(g_req(0)), sp, extra)
+  End If
+  g_req(sp) = 125
+  sp = sp + 1
   g_req(sp) = 0
   Return AddressOf(g_req(0))
+End Function
+
+Private Function TBuildReq(ids As Pointer, count As Integer) As Pointer
+  Return TBuildReqX(ids, count, 0)
 End Function
 
 ' --- the driven stream: the pump ticks ChatStreamPump (as the HTTP layer's
@@ -406,5 +417,73 @@ Test "guards: off means off"
   Assert TFindStr(sse4, sl4, "\"completion_tokens\": 40") >= 0
   Free(sse4)
   ArenaDestroy(ByRef a4)
+  TEnd()
+End Test
+Test "guards: the thinking budget ends the thinking"
+  Assert TSetup() = 0
+  ' the config budget at 6: the 6th reasoning token ends it — the breaker
+  ' for a phrase-level spiral the run counter cannot see
+  ChatSetThinkingGuard("0", "0")
+  ChatSetThinkingBudget("6")
+  Dim seqB(64) As Long
+  Dim tiB As Integer = 0
+  While tiB < 40 Do
+    seqB(tiB) = 17
+    tiB = tiB + 1
+  End While
+  Dim aB As Arena = ArenaCreate(4194304)
+  Dim sseB As Pointer = 0
+  Assert TSRunStreamPump(ByRef aB, TBuildReq(AddressOf(seqB(0)), 40), ByRef sseB) = 0
+  Dim slB As Long = Long(StrLen(sseB))
+  Assert TFindStr(sseB, slB, "\"reasoning_content\": \"f\"") >= 0
+  Assert TFindStr(sseB, slB, "\"finish_reason\": \"length\"") >= 0
+  Assert TFindStr(sseB, slB, "data: [DONE]") >= 0
+  Assert TFindStr(sseB, slB, "\"completion_tokens\": 40") < 0
+  Free(sseB)
+  ArenaDestroy(ByRef aB)
+  TEnd()
+End Test
+
+Test "guards: the request's budget field wins"
+  Assert TSetup() = 0
+  ' config budget 0 (none); the request's thinking.budget_tokens is 5
+  ChatSetThinkingGuard("0", "0")
+  ChatSetThinkingBudget("0")
+  Dim seqC(64) As Long
+  Dim tiC As Integer = 0
+  While tiC < 40 Do
+    seqC(tiC) = 17
+    tiC = tiC + 1
+  End While
+  Dim aC As Arena = ArenaCreate(4194304)
+  Dim sseC As Pointer = 0
+  Assert TSRunStreamPump(ByRef aC, TBuildReqX(AddressOf(seqC(0)), 40, ", \"thinking\": {\"budget_tokens\": 5}"), ByRef sseC) = 0
+  Dim slC As Long = Long(StrLen(sseC))
+  Assert TFindStr(sseC, slC, "\"finish_reason\": \"length\"") >= 0
+  Assert TFindStr(sseC, slC, "data: [DONE]") >= 0
+  Free(sseC)
+  ArenaDestroy(ByRef aC)
+  TEnd()
+End Test
+
+Test "guards: budget zero is no cap"
+  Assert TSetup() = 0
+  ' both breakers and the budget off: the 40-token run completes whole
+  ChatSetThinkingGuard("0", "0")
+  ChatSetThinkingBudget("0")
+  Dim seqD(64) As Long
+  Dim tiD As Integer = 0
+  While tiD < 40 Do
+    seqD(tiD) = 17
+    tiD = tiD + 1
+  End While
+  Dim aD As Arena = ArenaCreate(4194304)
+  Dim sseD As Pointer = 0
+  Assert TSRunStreamPump(ByRef aD, TBuildReq(AddressOf(seqD(0)), 40), ByRef sseD) = 0
+  Dim slD As Long = Long(StrLen(sseD))
+  Assert TFindStr(sseD, slD, "\"finish_reason\": \"stop\"") >= 0
+  Assert TFindStr(sseD, slD, "\"completion_tokens\": 40") >= 0
+  Free(sseD)
+  ArenaDestroy(ByRef aD)
   TEnd()
 End Test

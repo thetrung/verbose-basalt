@@ -126,6 +126,10 @@ Private Static g_grCarryN As Integer = 0
 Private Static g_grFired As Integer = 0        ' a guard ended the thinking this request
 Private Static g_grReason(96) As Byte          ' the log line's reason text
 Private Static g_grScan(2120) As Byte          ' carry + this piece's bytes, for the fence scan
+Private Static g_grBudgetDefault As Long = 0   ' the config's thinking budget (0: none)
+Private Static g_grThought As Long = 0         ' the reasoning tokens fed this request
+Private Static g_grBudget As Long = 0          ' this request's resolved budget (0: none)
+Private Static g_grErrBuf(96) As Byte          ' a budget-field error's message
 
 ' The guard knobs from the config's model entry (main.vb; the text words
 ' carry the numbers, null keeps the default: 256 loop tokens, 0 blocks).
@@ -146,17 +150,27 @@ Public Sub ChatSetThinkingGuard(loopText As Pointer, blocksText As Pointer)
   End If
 End Sub
 
+' The thinking budget from the config's model entry (python's
+' --reasoning-budget-tokens default: 0 = none). Null keeps the default.
+Public Sub ChatSetThinkingBudget(budgetText As Pointer)
+  If Not IsNull(budgetText) Then
+    Dim v As Long = ChatParseWordNum(budgetText)
+    If v < 0 Then
+      v = 0
+    End If
+    g_grBudgetDefault = v
+  End If
+End Sub
+
 ' 1 when a guard fired (the HTTP layer's finish override reads it too).
 Public Function ChatStreamGuardFired() As Integer
   Return g_grFired
 End Function
 
-' The log line python prints when a breaker ends the thinking: stdout, one
-' write, no buffering ("[server] thinking <reason>, ending it").
-Private Sub ChatGuardLog(reason As Pointer)
-  Dim line(160) As Byte
-  Dim pre As Pointer = "[server] thinking "
-  Dim post As Pointer = ", ending it"
+' One log line on stdout, one write, no buffering (python's prints).
+Private Sub ChatLogLine(body As Pointer)
+  Dim line(256) As Byte
+  Dim pre As Pointer = "[server] "
   Dim n As Long = 0
   Dim i As Integer = 0
   While pre(i) <> 0 Do
@@ -165,14 +179,8 @@ Private Sub ChatGuardLog(reason As Pointer)
     i = i + 1
   End While
   i = 0
-  While reason(i) <> 0 Do
-    line(n) = reason(i)
-    n = n + 1
-    i = i + 1
-  End While
-  i = 0
-  While post(i) <> 0 Do
-    line(n) = post(i)
+  While body(i) <> 0 Do
+    line(n) = body(i)
     n = n + 1
     i = i + 1
   End While
@@ -183,6 +191,164 @@ Private Sub ChatGuardLog(reason As Pointer)
     w = 0    ' a lost log line is not worth a retry
   End If
 End Sub
+
+' The breakers' log line, python's shape: "thinking <reason>, ending it".
+Private Sub ChatGuardLog(reason As Pointer)
+  Dim body(160) As Byte
+  Dim pre As Pointer = "thinking "
+  Dim post As Pointer = ", ending it"
+  Dim n As Long = 0
+  Dim i As Integer = 0
+  While pre(i) <> 0 Do
+    body(n) = pre(i)
+    n = n + 1
+    i = i + 1
+  End While
+  i = 0
+  While reason(i) <> 0 Do
+    body(n) = reason(i)
+    n = n + 1
+    i = i + 1
+  End While
+  i = 0
+  While post(i) <> 0 Do
+    body(n) = post(i)
+    n = n + 1
+    i = i + 1
+  End While
+  ChatLogLine(AddressOf(body(0)))
+End Sub
+
+' What every breaker does when it fires (python's wrap, minus the
+' continuation pass M3 lands): stop the engine, drop the unread tokens,
+' write the think-close so the parser leaves the thinking.
+Private Sub ChatGuardStop()
+  g_grFired = 1
+  g_grFences = 0
+  g_grCarryN = 0
+  EngStopRequest()
+  ' drop what was not fed: the ring's remaining ids (the engine's last
+  ' tokens before the STOP land but are never read — python breaks out
+  ' of the token loop and closes), this tick's ranges and feed bytes
+  SpinLockAcquire(ByRef g_stLock)
+  g_stIdsHead = 0
+  g_stIdsN = 0
+  SpinLockRelease(ByRef g_stLock)
+  g_thinkRgN = 0
+  g_stFeedLen = 0
+  ' write the think-close so the parser leaves the thinking (python's
+  ' extra for the looped wrap: the close tag alone)
+  Dim mb As Pointer = TkMarkBytes(TK_SLOT_THINK_CLOSE)
+  If Not IsNull(mb) Then
+    Dim frc As Integer = CQ4StreamFeed(mb, 4, 0)
+    If frc <> CQ4_OK Then
+      frc = 0   ' the close could not be written; the stop stands
+    End If
+  End If
+End Sub
+
+' Resolve this request's thinking budget (python service.py reasoning_budget
+' + answer_budget): the request's field wins (reasoning_budget_tokens, then
+' thinking_budget_tokens, then llama.cpp's reasoning_budget, then
+' Anthropic's thinking.budget_tokens; a null reads as absent; a whole float
+' is its integer; an explicit non-positive opts out), the config default
+' fills in, and the answer-room's room cap keeps the answer its share
+' (ANSWER_ROOM_MIN_CAP 32, ANSWER_RESERVE_MIN 512, a quarter of the cap at
+' most half — M3's wrap-up text will cost some of the room; until then the
+' whole room is thinking's). Sets g_grBudget; 0 ok, -1: not a whole number
+' (the message lands in g_grErrBuf).
+Private Function ChatResolveBudget(reqDoc As JsonDoc, reqId As Integer, maxNew As Long, thinking As Integer) As Integer
+  Dim bid As Integer = JsonGet(ByRef reqDoc, reqId, "reasoning_budget_tokens")
+  If bid < 0 Then
+    bid = JsonGet(ByRef reqDoc, reqId, "thinking_budget_tokens")
+  End If
+  If bid < 0 Then
+    bid = JsonGet(ByRef reqDoc, reqId, "reasoning_budget")
+  End If
+  If bid < 0 Then
+    Dim tid As Integer = JsonGet(ByRef reqDoc, reqId, "thinking")
+    If tid >= 0 Then
+      If JsonKindOf(ByRef reqDoc, tid) = 7 Then
+        bid = JsonGet(ByRef reqDoc, tid, "budget_tokens")
+      End If
+    End If
+  End If
+  Dim explicit As Integer = 0
+  Dim value As Long = 0
+  If (bid >= 0) And (Not JsonIsNull(ByRef reqDoc, bid)) Then
+    explicit = 1
+    If JsonKindOf(ByRef reqDoc, bid) = 3 Then
+      value = JsonAsLong(ByRef reqDoc, bid, 0)
+    Else
+      If JsonKindOf(ByRef reqDoc, bid) = 4 Then
+        ' a whole float is its integer (python takes 5.0 as 5)
+        Dim fv As Double = JsonAsDouble(ByRef reqDoc, bid, 0.0)
+        Dim iv As Long = Long(fv)
+        If fv = Double(iv) Then
+          value = iv
+        Else
+          Dim em As Pointer = "reasoning_budget_tokens: expected a whole number (0 = none)"
+          Dim ei As Integer = 0
+          While em(ei) <> 0 Do
+            g_grErrBuf(ei) = em(ei)
+            ei = ei + 1
+          End While
+          g_grErrBuf(ei) = 0
+          Return -1
+        End If
+      Else
+        Dim em2 As Pointer = "reasoning_budget_tokens: expected a whole number (0 = none)"
+        Dim ei2 As Integer = 0
+        While em2(ei2) <> 0 Do
+          g_grErrBuf(ei2) = em2(ei2)
+          ei2 = ei2 + 1
+        End While
+        g_grErrBuf(ei2) = 0
+        Return -1
+      End If
+    End If
+  End If
+  Dim budget As Long = 0
+  If explicit = 1 Then
+    If value > 0 Then
+      budget = value
+    End If
+  Else
+    budget = g_grBudgetDefault
+  End If
+  If (thinking = 1) And (budget > 0) Then
+    Dim reserve As Long = 0
+    If maxNew >= 32 Then
+      reserve = maxNew / 4
+      If reserve < 512 Then
+        reserve = 512
+      End If
+      Dim halfCap As Long = maxNew / 2
+      If reserve > halfCap Then
+        reserve = halfCap
+      End If
+    End If
+    If reserve > 0 Then
+      Dim room As Long = maxNew - reserve
+      If budget > room Then
+        budget = room
+        Dim rn As Long = 0
+        Dim b1 As Pointer = "thinking budget "
+        rn = ChatCopy(AddressOf(g_grReason(0)), rn, b1, Long(StrLen(b1)))
+        rn = ChatPutNum(AddressOf(g_grReason(0)), rn, room)
+        Dim b2 As Pointer = " tokens, output cap "
+        rn = ChatCopy(AddressOf(g_grReason(0)), rn, b2, Long(StrLen(b2)))
+        rn = ChatPutNum(AddressOf(g_grReason(0)), rn, maxNew)
+        Dim b3 As Pointer = " (answer-room auto)"
+        rn = ChatCopy(AddressOf(g_grReason(0)), rn, b3, Long(StrLen(b3)))
+        g_grReason(rn) = 0
+        ChatLogLine(AddressOf(g_grReason(0)))
+      End If
+    End If
+  End If
+  g_grBudget = budget
+  Return 0
+End Function
 
 ' Start the request gate. Call once at startup, before any request thread.
 Public Sub ChatInit()
@@ -1901,6 +2067,8 @@ Public Function ChatStreamBegin(ByRef a As Arena, reqDoc As JsonDoc, reqId As In
   g_grFences = 0
   g_grCarryN = 0
   g_grFired = 0
+  g_grThought = 0
+  g_grBudget = 0
   g_grReason(0) = 0
 
   ' --- 1. normalize ---
@@ -1969,6 +2137,13 @@ Public Function ChatStreamBegin(ByRef a As Arena, reqDoc As JsonDoc, reqId As In
   Dim thinking As Integer = 1
   If norm.enableThinking = 0 Then
     thinking = 0
+  End If
+  ' --- the thinking budget (GUARDS.md M4; python reasoning_budget +
+  ' answer_budget): the request's field, the config default, the room cap ---
+  If ChatResolveBudget(reqDoc, reqId, maxNew, thinking) <> 0 Then
+    ChatFail(ByRef a, ByRef out, 400, "invalid_request_error", AddressOf(g_grErrBuf(0)))
+    ChatStreamEnd()
+    Return -1
   End If
   Dim sreset As Integer = CQ4StreamReset(thinking, norm.doc, norm.toolsId)
   If sreset <> CQ4_OK Then
@@ -2278,9 +2453,6 @@ Private Function ChatStreamFeedRanges() As Integer
         wantFire = 1
       End If
       If (wantFire = 1) And (CQ4StreamHeld() = 0) And (TkDetokPending() = 0) Then
-        g_grFired = 1
-        g_grFences = 0
-        g_grCarryN = 0
         ' the reason text, then python's log line on stdout
         Dim rp As Long = 0
         If stagnated = 1 Then
@@ -2298,26 +2470,27 @@ Private Function ChatStreamFeedRanges() As Integer
         End If
         g_grReason(rp) = 0
         ChatGuardLog(AddressOf(g_grReason(0)))
-        EngStopRequest()
-        ' drop what was not fed: the ring's remaining ids (the engine's last
-        ' tokens before the STOP land but are never read — python breaks out
-        ' of the token loop and closes), this tick's ranges and feed bytes
-        SpinLockAcquire(ByRef g_stLock)
-        g_stIdsHead = 0
-        g_stIdsN = 0
-        SpinLockRelease(ByRef g_stLock)
-        g_thinkRgN = 0
-        g_stFeedLen = 0
-        ' write the think-close so the parser leaves the thinking (python's
-        ' extra for the looped wrap: the close tag alone)
-        Dim mb As Pointer = TkMarkBytes(TK_SLOT_THINK_CLOSE)
-        If Not IsNull(mb) Then
-          Dim frc As Integer = CQ4StreamFeed(mb, 4, 0)
-          If frc <> CQ4_OK Then
-            frc = 0   ' the close could not be written; the stop stands
-          End If
-        End If
+        ChatGuardStop()
         Break
+      End If
+      ' the budget counter (python's thought): post-feed reasoning tokens —
+      ' the cap that breaks a phrase-level spiral the run counter cannot see
+      If g_grBudget > 0 Then
+        If CQ4StreamInReasoning() = 1 Then
+          g_grThought = g_grThought + 1
+        End If
+        If (g_grThought >= g_grBudget) And (CQ4StreamHeld() = 0) And (TkDetokPending() = 0) Then
+          Dim bp As Long = 0
+          Dim bc1 As Pointer = "budget reached ("
+          bp = ChatCopy(AddressOf(g_grReason(0)), bp, bc1, Long(StrLen(bc1)))
+          bp = ChatPutNum(AddressOf(g_grReason(0)), bp, g_grThought)
+          Dim bc2 As Pointer = " tokens)"
+          bp = ChatCopy(AddressOf(g_grReason(0)), bp, bc2, Long(StrLen(bc2)))
+          g_grReason(bp) = 0
+          ChatGuardLog(AddressOf(g_grReason(0)))
+          ChatGuardStop()
+          Break
+        End If
       End If
     End If
     i = i + 1

@@ -539,6 +539,7 @@ Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integ
   ' --thinking-max-codeblocks default 0 — GUARDS.md)
   Dim grLoopText As Pointer = 0
   Dim grBlocksText As Pointer = 0
+  Dim grBudgetText As Pointer = 0
   Dim swc As Integer = CfgServerOptionCount()
   Dim swi As Integer = 0
   While swi < swc Do
@@ -550,10 +551,14 @@ Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integ
       If StrEq(sw, "--thinking-max-codeblocks") Then
         grBlocksText = CfgServerOptionWord(swi + 1)
       End If
+      If StrEq(sw, "--reasoning-budget-tokens") Then
+        grBudgetText = CfgServerOptionWord(swi + 1)
+      End If
     End If
     swi = swi + 1
   End While
   ChatSetThinkingGuard(grLoopText, grBlocksText)
+  ChatSetThinkingBudget(grBudgetText)
   Dim tv(16) As Byte
   g_serveCreated = time(AddressOf(tv(0)))
   g_serveAlias = alias
