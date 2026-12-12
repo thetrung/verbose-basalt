@@ -673,7 +673,7 @@ Private Function TBuildBigRequest(n As Integer) As Pointer
   Dim pos As Long = 0
   TCopy(buf, ByRef pos, "{\"messages\": [")
   Dim k As Integer = 0
-  While k < (n - 1)
+  While k < (n - 1) Do
     TCopy(buf, ByRef pos, "{\"role\": \"user\", \"content\": \"m\"}, ")
     k = k + 1
   End While
