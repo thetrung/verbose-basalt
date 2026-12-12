@@ -575,7 +575,7 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
   End If
   Dim cmd As Pointer = argv(1)
   If StrEq(cmd, "--version") Or StrEq(cmd, "-v") Then
-    Printf("verbose-basalt 0.1.0-dev (VerBose-Lang)\n")
+    Printf("verbose-basalt 0.1.0 (VerBose-Lang)\n")
     Return 0
   End If
   If StrEq(cmd, "--help") Or StrEq(cmd, "-h") Then
