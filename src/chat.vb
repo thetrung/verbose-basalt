@@ -22,7 +22,7 @@
 ' - finish_reason: "tool_calls" when the reply completed at least one call
 '   and the engine said "stop"; "length" on the engine's "length"; else
 '   "stop" (api/openai.py finish_reason).
-' - usage: prompt/completion tokens from the engine's DONE line;
+' - usage: prompt/completion tokens from the engine's DONE line; reasoning_tokens counted per id while the parser is reasoning;
 '   cached_tokens 0 (the conversation cache is P1), reasoning_tokens 0 (P1).
 ' - tool_calls arguments are RE-SERIALIZED from the parsed values with
 '   Python's json.dumps separators (", " and ": "); Python streams the raw
@@ -92,6 +92,10 @@ Private Static g_stTextCap As Long = 0
 Private Static g_stFeedBuf As Pointer = 0      ' this tick's detok bytes
 Private Static g_stFeedLen As Long = 0
 Private Static g_stFeedCap As Long = 0
+Private Static g_thinkN As Long = 0            ' tokens fed while reasoning (usage)
+Private Static g_thinkRgN As Integer = 0       ' the tick's per-id byte ranges
+Private Static g_thinkRgs As Pointer = 0       ' Long[]: (start, len) pairs
+Private Static g_thinkRgCap As Integer = 0
 Private Static g_stEvN As Long = 0             ' the queued SSE payloads
 Private Static g_stEvCap As Long = 0
 Private Static g_stEvPtr As Pointer = 0        ' Pointer[] (Malloc'd payloads)
@@ -563,6 +567,40 @@ Private Function ChatDetokIds(a As Arena, ids As Pointer, count As Long) As Poin
   Return buf
 End Function
 
+' The reasoning-token count of a batch reply: the same per-id pass the stream
+' driver runs live (Python: thinking_n += parser.state == "reasoning" before
+' each token's feed). The stream parser is idle in batch mode, so it is
+' borrowed here; its destroy also tears the shared arena down, so the caller
+' re-resets the single pass before parsing for real.
+Private Function ChatCountThink(ids As Pointer, count As Long, thinking As Integer,
+                                norm As ReqNorm) As Long
+  If CQ4StreamReset(thinking, norm.doc, norm.toolsId) <> CQ4_OK Then
+    Return 0
+  End If
+  Dim n As Long = 0
+  Dim tbuf(2100) As Byte
+  TkDetokReset()
+  Dim i As Long = 0
+  While i < count Do
+    Dim id As Long = PtrRead(PtrAdd(ids, i * Long(8)), Long)
+    If TkIsStopId(id) Then
+      Break                       ' Python: the stop token is not fed nor counted
+    End If
+    If CQ4StreamInReasoning() = 1 Then
+      n = n + 1
+    End If
+    Dim pos As Integer = 0
+    If TkDetokPush(id, AddressOf(tbuf(0)), ByRef pos, 2100) = 0 Then
+      If CQ4StreamFeed(AddressOf(tbuf(0)), pos, 0) <> CQ4_OK Then
+        Break
+      End If
+    End If
+    i = i + 1
+  End While
+  CQ4StreamDestroy()
+  Return n
+End Function
+
 ' =============================================================================
 ' Tool call arguments: the parsed values as Python's json.dumps text
 ' =============================================================================
@@ -796,6 +834,11 @@ Private Sub ChatCompletionsLocked(ByRef a As Arena, reqDoc As JsonDoc, reqId As 
     thinking = 0
   End If
   CQ4ParseReset(thinking, norm.doc, norm.toolsId)
+  ' usage reasoning_tokens: the per-id count pass (Python's thinking_n). It
+  ' borrows the stream parser and leaves the shared arena torn down, so the
+  ' single pass is re-reset before the real parse.
+  g_thinkN = ChatCountThink(g_tokIds, g_tokN, thinking, norm)
+  CQ4ParseReset(thinking, norm.doc, norm.toolsId)
   rc = CQ4ParseReply(reply)
   If rc <> CQ4_OK Then
     CQ4ParseDestroy()
@@ -988,7 +1031,9 @@ Private Function ChatUsageJson(ByRef a As Arena, promptTokens As Long, completio
   JwPutLongRaw(ByRef w, completionTokens)
   JwPutStr(ByRef w, ", \"total_tokens\": ")
   JwPutLongRaw(ByRef w, promptTokens + completionTokens)
-  JwPutStr(ByRef w, ", \"prompt_tokens_details\": {\"cached_tokens\": 0}, \"completion_tokens_details\": {\"reasoning_tokens\": 0}}")
+  JwPutStr(ByRef w, ", \"prompt_tokens_details\": {\"cached_tokens\": 0}, \"completion_tokens_details\": {\"reasoning_tokens\": ")
+  JwPutLongRaw(ByRef w, g_thinkN)
+  JwPutStr(ByRef w, "}}")
   If w.overflow Then
     Return 0
   End If
@@ -1687,6 +1732,9 @@ Private Sub ChatStreamFreeBufs()
   If Not IsNull(g_stFeedBuf) Then
     Free(g_stFeedBuf)
   End If
+  If Not IsNull(g_thinkRgs) Then
+    Free(g_thinkRgs)
+  End If
   If Not IsNull(g_stIdBuf) Then
     Free(g_stIdBuf)
   End If
@@ -1701,6 +1749,9 @@ Private Sub ChatStreamFreeBufs()
   g_stFeedBuf = 0
   g_stFeedLen = 0
   g_stFeedCap = 0
+  g_thinkRgs = 0
+  g_thinkRgCap = 0
+  g_thinkRgN = 0
   g_stIdBuf = 0
 End Sub
 
@@ -1728,6 +1779,7 @@ Public Function ChatStreamBegin(ByRef a As Arena, reqDoc As JsonDoc, reqId As In
 
   ' --- reset the per-request engine state (the batch path's) ---
   g_tokN = 0
+  g_thinkN = 0
   g_doneGen = 0
   g_donePromptTokens = 0
   If Not IsNull(g_doneFinish) Then
@@ -1922,6 +1974,7 @@ End Function
 ' write. -1: the reply could not be read (a token outside the vocabulary,
 ' the buffer gave out, the parser failed) — the caller closes the stream.
 Private Function ChatStreamDrainRing() As Integer
+  g_thinkRgN = 0
   SpinLockAcquire(ByRef g_stLock)
   Dim head As Long = g_stIdsHead
   Dim total As Long = g_stIdsN
@@ -1981,16 +2034,45 @@ Private Function ChatStreamDrainRing() As Integer
       Dim id As Long = PtrRead(PtrAdd(g_stIds, head * Long(8)), Long)
       head = head + 1
       Dim pos0 As Integer = pos
-      If TkDetokPush(id, g_stTextBuf, ByRef pos, tcap) <> 0 Then
-        fail = 1
-      Else
-        If pos > pos0 Then
-          Dim k As Integer = pos0
-          While k < pos Do
-            g_stFeedBuf(Long(g_stFeedLen)) = g_stTextBuf(k)
-            g_stFeedLen = g_stFeedLen + 1
-            k = k + 1
+      If Not TkIsStopId(id) Then
+        ' the id's bytes get their own range: the pump feeds per id, so the
+        ' reasoning count can be taken between the feeds (Python's order)
+        If g_thinkRgN >= g_thinkRgCap Then
+          Dim newRg As Integer = g_thinkRgCap
+          If newRg < 64 Then
+            newRg = 64
+          End If
+          newRg = newRg * 2
+          Dim nrb As Pointer = Malloc(Long(newRg) * 2 * Long(8))
+          If IsNull(nrb) Then
+            SpinLockRelease(ByRef g_stLock)
+            Return -1
+          End If
+          Dim ri As Long = 0
+          While ri < Long(g_thinkRgN) * 2 Do
+            PtrWrite(PtrAdd(nrb, ri * Long(8)), Long, PtrRead(PtrAdd(g_thinkRgs, ri * Long(8)), Long))
+            ri = ri + 1
           End While
+          If Not IsNull(g_thinkRgs) Then
+            Free(g_thinkRgs)
+          End If
+          g_thinkRgs = nrb
+          g_thinkRgCap = newRg
+        End If
+        PtrWrite(PtrAdd(g_thinkRgs, Long(g_thinkRgN) * 2 * Long(8)), Long, g_stFeedLen)
+        If TkDetokPush(id, g_stTextBuf, ByRef pos, tcap) <> 0 Then
+          fail = 1
+        Else
+          PtrWrite(PtrAdd(g_thinkRgs, (Long(g_thinkRgN) * 2 + 1) * Long(8)), Long, Long(pos - pos0))
+          g_thinkRgN = g_thinkRgN + 1
+          If pos > pos0 Then
+            Dim k As Integer = pos0
+            While k < pos Do
+              g_stFeedBuf(Long(g_stFeedLen)) = g_stTextBuf(k)
+              g_stFeedLen = g_stFeedLen + 1
+              k = k + 1
+            End While
+          End If
         End If
       End If
     End While
@@ -2003,16 +2085,37 @@ Private Function ChatStreamDrainRing() As Integer
   Return 0
 End Function
 
+' Feeds each id's bytes individually, in order: Python checks the parser's
+' state before feeding each token's piece (thinking_n), so the reasoning
+' count is taken per id and the feeds happen between the counts. Feeding a
+' tick's bytes id by id is the same parser trajectory as one combined feed
+' (the cut-invariance contract); the events queue up until serialization.
+Private Function ChatStreamFeedRanges() As Integer
+  Dim i As Integer = 0
+  While i < g_thinkRgN Do
+    Dim st As Long = PtrRead(PtrAdd(g_thinkRgs, Long(i) * 2 * Long(8)), Long)
+    Dim ln As Integer = Integer(PtrRead(PtrAdd(g_thinkRgs, (Long(i) * 2 + 1) * Long(8)), Long))
+    If CQ4StreamInReasoning() = 1 Then
+      g_thinkN = g_thinkN + 1
+    End If
+    If CQ4StreamFeed(PtrAdd(g_stFeedBuf, st), ln, 0) <> CQ4_OK Then
+      g_thinkRgN = 0
+      g_stFeedLen = 0
+      Return -1
+    End If
+    i = i + 1
+  End While
+  g_thinkRgN = 0
+  g_stFeedLen = 0
+  Return 0
+End Function
+
 Public Function ChatStreamPump() As Integer
   If ChatStreamDrainRing() <> 0 Then
     Return -1
   End If
-  If g_stFeedLen > 0 Then
-    Dim frc As Integer = CQ4StreamFeed(g_stFeedBuf, Integer(g_stFeedLen), 0)
-    g_stFeedLen = 0
-    If frc <> CQ4_OK Then
-      Return -1
-    End If
+  If ChatStreamFeedRanges() <> 0 Then
+    Return -1
   End If
   Return ChatStreamSerialize()
 End Function
@@ -2022,6 +2125,9 @@ End Function
 Public Function ChatStreamFinal() As Integer
   ' the last tokens may not have been pumped yet: drain the ring first
   If ChatStreamDrainRing() <> 0 Then
+    Return -1
+  End If
+  If ChatStreamFeedRanges() <> 0 Then
     Return -1
   End If
   Dim oldPos As Integer = Integer(g_stTextLen)

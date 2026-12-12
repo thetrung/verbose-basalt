@@ -737,3 +737,30 @@ Test "stream: STOP ends the decode early"
   Assert g_stopToks < 60
   TEnd()
 End Test
+
+Test "stream: usage counts the reasoning tokens"
+  Assert TSetup() = 0
+  Dim a As Arena = ArenaCreate(4194304)
+  Dim sse As Pointer = 0
+  Assert TSRunStream(ByRef a, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK 20,6,21\"}], \"max_tokens\": 10, \"stream\": true}", ByRef sse) = 0
+  Dim sl As Long = Long(StrLen(sse))
+  ' the(20) and the close mark(6) are fed while the parser is reasoning —
+  ' Python's thinking_n checks the state before each feed, so both count
+  Assert TFindStr(sse, sl, "\"reasoning_tokens\": 2") >= 0
+  Free(sse)
+  ArenaDestroy(ByRef a)
+  TEnd()
+End Test
+
+Test "stream: the stop token emits no text"
+  Assert TSetup() = 0
+  Dim a As Arena = ArenaCreate(4194304)
+  Dim sse As Pointer = 0
+  Assert TSRunStream(ByRef a, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK 20,6,21,9\"}], \"max_tokens\": 10, \"stream\": true}", ByRef sse) = 0
+  Dim sl As Long = Long(StrLen(sse))
+  Assert TFindStr(sse, sl, "\"content\": \"hello\"") >= 0
+  Assert TFindStr(sse, sl, "<|im_end|>") < 0
+  Free(sse)
+  ArenaDestroy(ByRef a)
+  TEnd()
+End Test

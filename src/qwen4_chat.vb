@@ -3015,6 +3015,18 @@ Public Sub CQ4StreamRewind(mark As Long)
   ArenaRewind(ByRef g_q4pArena, mark)
 End Sub
 
+' Python counts the thinking tokens by checking parser.state == "reasoning"
+' before feeding each token; the driver asks this per id, before the feed.
+Public Function CQ4StreamInReasoning() As Integer
+  If (g_q4sAlive = 0) Then
+    Return 0
+  End If
+  If g_q4sState = CQ4P_ST_REASONING Then
+    Return 1
+  End If
+  Return 0
+End Function
+
 Public Function CQ4StreamReset(thinking As Integer, toolsDoc As JsonDoc, toolsId As Integer) As Integer
   CQ4ParseReset(thinking, toolsDoc, toolsId)
   g_q4Failed = 0

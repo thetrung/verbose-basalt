@@ -590,3 +590,40 @@ Test "chat: HTTP e2e — POST /v1/chat/completions"
   HttpServerStop()
   TEnd()
 End Test
+
+Test "chat: usage counts the reasoning tokens"
+  Assert TSetup() = 0
+  Dim a As Arena = ArenaCreate(4194304)
+  Dim out As ChatOut
+  ' the(20) </think>(6) hello(21): the(20) and the close mark are fed while
+  ' the parser is reasoning (Python's thinking_n checks the state first)
+  Assert TRunChat(ByRef a, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK 20,6,21\"}], \"max_tokens\": 10}", ByRef out) = 0
+  Assert out.status = 200
+  Dim doc2 As JsonDoc = JsonParse(ByRef a, out.body)
+  Assert doc2.ok
+  Dim usage As Integer = JsonGet(ByRef doc2, doc2.root, "usage")
+  Dim ctd As Integer = JsonGet(ByRef doc2, usage, "completion_tokens_details")
+  Assert JsonAsLong(ByRef doc2, JsonGet(ByRef doc2, ctd, "reasoning_tokens"), -1) = 2
+  ArenaDestroy(ByRef a)
+  TEnd()
+End Test
+
+Test "chat: the stop token emits no text"
+  Assert TSetup() = 0
+  Dim a As Arena = ArenaCreate(4194304)
+  Dim out As ChatOut
+  ' the(20) </think>(6) hello(21) <|im_end|>(9): the engine stops on the stop
+  ' token and nothing of it leaks into the reply (Python breaks before the
+  ' detokenizer)
+  Assert TRunChat(ByRef a, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK 20,6,21,9\"}], \"max_tokens\": 10}", ByRef out) = 0
+  Assert out.status = 200
+  Dim doc2 As JsonDoc = JsonParse(ByRef a, out.body)
+  Assert doc2.ok
+  Dim choice0 As Integer = JsonAt(ByRef doc2, JsonGet(ByRef doc2, doc2.root, "choices"), 0)
+  Dim msg As Integer = JsonGet(ByRef doc2, choice0, "message")
+  Assert StrEq(JsonAsString(ByRef doc2, JsonGet(ByRef doc2, msg, "reasoning_content"), ""), "the")
+  Assert StrEq(JsonAsString(ByRef doc2, JsonGet(ByRef doc2, msg, "content"), ""), "hello")
+  Assert TFindStr(out.body, out.bodyLen, "<|im_end|>") < 0
+  ArenaDestroy(ByRef a)
+  TEnd()
+End Test

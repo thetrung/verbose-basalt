@@ -532,6 +532,12 @@ End Function
 ' Push one token id: its bytes through the incremental decoder, or the
 ' mark when the id is a control token with one. Appends to buf at pos.
 Public Function TkDetokPush(id As Long, buf As Pointer, ByRef pos As Integer, cap As Integer) As Integer
+  ' The stop ids emit no text: Python's token loop breaks before the
+  ' detokenizer sees them, so the stop token never reaches the parser
+  ' (the finish reason comes from the engine's DONE line).
+  If TkIsStopId(id) Then
+    Return TK_OK
+  End If
   Dim slot As Integer = TkMarkSlot(id)
   If slot >= 0 Then
     ' A split character before the mark is cut there (one U+FFFD).

@@ -279,13 +279,14 @@ Test "tokenizer: real Qwen4 pack (skipped when the model file is absent)"
   Assert TkMarkSlot(248068) = 0
   Assert TkIsStopId(248046)
   Assert TkIsStopId(248044)
-  ' <|im_end|> is a stop id without a mark, so it decodes as raw text
-  ' "<|im_end|>" (10 ASCII bytes)
+  ' <|im_end|> and <|endoftext|> are stop ids: they emit no text at all
+  ' (Python's token loop breaks before the detokenizer, so the stop token
+  ' never reaches the parser)
   TResetOut()
   TkDetokPush(248046, AddressOf(g_tout(0)), ByRef g_tpos, 256)
-  Assert g_tpos = 10
-  Assert (Long(g_tout(0)) And 255) = 60
-  Assert (Long(g_tout(1)) And 255) = 124
+  Assert g_tpos = 0
+  TkDetokPush(248044, AddressOf(g_tout(0)), ByRef g_tpos, 256)
+  Assert g_tpos = 0
   TkUnload()
   PkClose()
 End Test
