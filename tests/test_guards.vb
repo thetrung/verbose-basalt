@@ -251,6 +251,17 @@ End Function
 
 ' The max_tokens variant (the no-room test's small cap).
 Private Function TBuildReqM(ids As Pointer, count As Integer, maxTok As Pointer) As Pointer
+  Return TBuildReqQ(ids, count, 0, 0, maxTok, 0)
+End Function
+
+' The max_tokens variant with a request field after "stream": true.
+Private Function TBuildReqMX(ids As Pointer, count As Integer, maxTok As Pointer, extra As Pointer) As Pointer
+  Return TBuildReqQ(ids, count, 0, 0, maxTok, extra)
+End Function
+
+' The full form: the MOCKTOK script + the MOCKTOK2 continuation script +
+' max_tokens + a request field after "stream": true.
+Private Function TBuildReqQ(ids As Pointer, count As Integer, cids As Pointer, ccount As Integer, maxTok As Pointer, extra As Pointer) As Pointer
   Dim sp As Integer = 0
   sp = TCopyAt(AddressOf(g_req(0)), sp, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK ")
   Dim i As Integer = 0
@@ -262,11 +273,47 @@ Private Function TBuildReqM(ids As Pointer, count As Integer, maxTok As Pointer)
     sp = TIdText(AddressOf(g_req(0)), sp, PtrRead(PtrAdd(ids, Long(i) * 8), Long))
     i = i + 1
   End While
+  If ccount > 0 Then
+    sp = TCopyAt(AddressOf(g_req(0)), sp, " MOCKTOK2 ")
+    Dim ci As Integer = 0
+    While ci < ccount Do
+      If ci > 0 Then
+        g_req(sp) = 44
+        sp = sp + 1
+      End If
+      sp = TIdText(AddressOf(g_req(0)), sp, PtrRead(PtrAdd(cids, Long(ci) * 8), Long))
+      ci = ci + 1
+    End While
+  End If
   sp = TCopyAt(AddressOf(g_req(0)), sp, "\"}], \"max_tokens\": ")
   sp = TCopyAt(AddressOf(g_req(0)), sp, maxTok)
-  sp = TCopyAt(AddressOf(g_req(0)), sp, ", \"stream\": true}")
+  sp = TCopyAt(AddressOf(g_req(0)), sp, ", \"stream\": true")
+  If Not IsNull(extra) Then
+    sp = TCopyAt(AddressOf(g_req(0)), sp, extra)
+  End If
+  sp = TCopyAt(AddressOf(g_req(0)), sp, "}")
   g_req(sp) = 0
   Return AddressOf(g_req(0))
+End Function
+
+' The completion_tokens figure out of the SSE payloads (-1: absent).
+Private Function TCompletionNum(buf As Pointer, len As Long) As Long
+  Dim needle As Pointer = "\"completion_tokens\": "
+  Dim at As Long = TFindStr(buf, len, needle)
+  If at < 0 Then
+    Return -1
+  End If
+  Dim nlen As Long = 0
+  While needle(nlen) <> 0 Do
+    nlen = nlen + 1
+  End While
+  Dim p As Long = at + nlen
+  Dim v As Long = 0
+  While (p < len) And (buf(p) >= 48) And (buf(p) <= 57) Do
+    v = v * 10 + Long(buf(p) - 48)
+    p = p + 1
+  End While
+  Return v
 End Function
 
 ' --- the driven stream: the pump ticks ChatStreamPump (as the HTTP layer's
@@ -614,5 +661,116 @@ Test "guards: budget zero is no cap"
   Assert TFindStr(sseD, slD, "\"completion_tokens\": 40") >= 0
   Free(sseD)
   ArenaDestroy(ByRef aD)
+  TEnd()
+End Test
+
+Test "guards: thinking_temperature rides the thinking pass"
+  Assert TSetup() = 0
+  ChatSetThinkingGuard("0", "0")
+  ChatSetThinkingBudget("0")
+  ' the request's thinking temperature: pass 1 (which starts inside the
+  ' thinking) carries think_temp + the close tag's id on the wire; the pass
+  ' ends inside the thinking (no close scripted), so there is no resume
+  Dim seqF(8) As Long
+  seqF(0) = 20
+  seqF(1) = 17
+  seqF(2) = 17
+  Dim seqFc(4) As Long
+  seqFc(0) = 20
+  seqFc(1) = 21
+  Dim aF As Arena = ArenaCreate(4194304)
+  Dim sseF As Pointer = 0
+  Assert TSRunStreamPump(ByRef aF, TBuildReqC(AddressOf(seqF(0)), 3, AddressOf(seqFc(0)), 2, ", \"thinking_temperature\": 1.5, \"temperature\": 0.7"), ByRef sseF) = 0
+  Dim slF As Long = Long(StrLen(sseF))
+  Assert TFindStr(sseF, slF, "\"reasoning_content\": \"the\"") >= 0
+  Assert TFindStr(sseF, slF, "\"finish_reason\": \"stop\"") >= 0
+  Assert TCompletionNum(sseF, slF) = 3
+  ' the wire carried the phase words (the mock echoes the last GEN-id line)
+  Dim samF As Pointer = EngInfoGet("genid_sam")
+  Assert Not IsNull(samF)
+  Dim samLenF As Long = 0
+  While samF(samLenF) <> 0 Do
+    samLenF = samLenF + 1
+  End While
+  Assert TFindStr(samF, samLenF, "think_temp=") >= 0
+  Assert TFindStr(samF, samLenF, "think_close=6") >= 0
+  Assert TFindStr(samF, samLenF, "temperature=0.7") >= 0
+  Free(sseF)
+  ArenaDestroy(ByRef aF)
+  TEnd()
+End Test
+
+Test "guards: the phase pass resumes when the thinking closes"
+  Assert TSetup() = 0
+  ChatSetThinkingGuard("0", "0")
+  ChatSetThinkingBudget("0")
+  ' pass 1 scripts the close tag (the real engine's phase machine stops the
+  ' pass on it; the mock runs the script on): the parser is out of the
+  ' thinking at the pass's end and room is left — python's resumed shape:
+  ' the next pass continues in the answer phase on the base words
+  Dim seqG(8) As Long
+  seqG(0) = 20
+  seqG(1) = 17
+  seqG(2) = 6
+  Dim seqGc(4) As Long
+  seqGc(0) = 20
+  seqGc(1) = 21
+  Dim aG As Arena = ArenaCreate(4194304)
+  Dim sseG As Pointer = 0
+  Assert TSRunStreamPump(ByRef aG, TBuildReqC(AddressOf(seqG(0)), 3, AddressOf(seqGc(0)), 2, ", \"thinking_temperature\": 1.5, \"temperature\": 0.7"), ByRef sseG) = 0
+  Dim slG As Long = Long(StrLen(sseG))
+  ' the continuation answered: 3 pass-1 tokens + 2 pass-2 tokens
+  Assert TFindStr(sseG, slG, "\"content\": \"the\"") >= 0
+  Assert TFindStr(sseG, slG, "\"finish_reason\": \"stop\"") >= 0
+  Assert TCompletionNum(sseG, slG) = 5
+  ' the last GEN-id line is the answer pass: the think keys are gone
+  Dim samG As Pointer = EngInfoGet("genid_sam")
+  Assert Not IsNull(samG)
+  Dim samLenG As Long = 0
+  While samG(samLenG) <> 0 Do
+    samLenG = samLenG + 1
+  End While
+  Assert TFindStr(samG, samLenG, "think_temp") < 0
+  Assert TFindStr(samG, samLenG, "temperature=0.7") >= 0
+  Free(sseG)
+  ArenaDestroy(ByRef aG)
+  TEnd()
+End Test
+
+Test "guards: the answer-room knob moves the budget cap"
+  Assert TSetup() = 0
+  ChatSetThinkingGuard("0", "0")
+  ' a fixed room of 30 over a cap of 40: the reserve is 30, the wrap-up
+  ' does not fit (40 - 30 - 16 < 1), so the budget is capped to 40 - 30 =
+  ' 10 — the fire lands at the 10th token and the continuation answers
+  ChatSetAnswerRoom("30")
+  Dim seqH(64) As Long
+  Dim tiH As Integer = 0
+  While tiH < 40 Do
+    seqH(tiH) = 17
+    tiH = tiH + 1
+  End While
+  Dim seqHc(4) As Long
+  seqHc(0) = 20
+  seqHc(1) = 21
+  Dim aH As Arena = ArenaCreate(4194304)
+  Dim sseH As Pointer = 0
+  Assert TSRunStreamPump(ByRef aH, TBuildReqQ(AddressOf(seqH(0)), 40, AddressOf(seqHc(0)), 2, "40", ", \"thinking\": {\"budget_tokens\": 20}"), ByRef sseH) = 0
+  Dim slH As Long = Long(StrLen(sseH))
+  Assert TFindStr(sseH, slH, "\"finish_reason\": \"stop\"") >= 0
+  Dim cH As Long = TCompletionNum(sseH, slH)
+  Assert cH >= 12
+  Free(sseH)
+  ' auto (the default): the reserve is 20 and the wrap-up fits, so the
+  ' budget is capped to 40 - 20 - 16 = 4 — the fire lands much earlier
+  ChatSetAnswerRoom("auto")
+  Dim sseH2 As Pointer = 0
+  Assert TSRunStreamPump(ByRef aH, TBuildReqQ(AddressOf(seqH(0)), 40, AddressOf(seqHc(0)), 2, "40", ", \"thinking\": {\"budget_tokens\": 20}"), ByRef sseH2) = 0
+  Dim slH2 As Long = Long(StrLen(sseH2))
+  Dim cH2 As Long = TCompletionNum(sseH2, slH2)
+  Assert cH2 <= 10
+  Assert cH > cH2
+  Free(sseH2)
+  ArenaDestroy(ByRef aH)
   TEnd()
 End Test

@@ -44,6 +44,15 @@ Declare Function getenv(name As Pointer) As Pointer
 Private Static g_serveAlias As Pointer = 0
 Private Static g_serveCreated As Long = 0
 
+' the serve CLI's guard knobs (GUARDS.md M4b: python's command line beats
+' the config file — parse_settings words file-then-cli): null keeps the
+' config's word (or the default when neither names it)
+Private Static g_cliLoopText As Pointer = 0
+Private Static g_cliBlocksText As Pointer = 0
+Private Static g_cliBudgetText As Pointer = 0
+Private Static g_cliRoomText As Pointer = 0
+Private Static g_cliForceCall As Integer = 0
+
 ' --- the streaming request's pump side (the gate holds one chat request) ---
 Private Static g_pumpFd As Integer = -1
 Private Static g_pumpGone As Integer = 0        ' 1: peer gone, 2: reply unreadable
@@ -503,17 +512,10 @@ Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integ
     Printf("verbose-basalt: %s\n", CfgErr())
     Return 1
   End If
-  ' the unwired MODEL_OPTIONS words ride after the built argv
-  Dim so As Integer = 0
-  While so < CfgServerOptionCount() Do
-    If argvCount >= 79 Then
-      Printf("verbose-basalt: too many engine words\n")
-      Return 1
-    End If
-    argvBuf(argvCount) = CfgServerOptionWord(so)
-    argvCount = argvCount + 1
-    so = so + 1
-  End While
+  ' the server-option words (MODEL_OPTIONS the engine does not take) stay
+  ' server-side: python's split is argparse's — a word the server parses is
+  ' its own, only the engine's flags ride its argv (and an engine refuses
+  ' an unknown flag: arguments.cpp treats one as an ERROR)
   argvBuf(argvCount) = 0
 
   ' --- 4. the engine log: $HOME/.cache/verbose-basalt/engine.log ---
@@ -534,12 +536,13 @@ Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integ
   ' --- 6. serve ---
   ChatSetModel(alias)
   ChatInit()
-  ' the thinking-guard knobs from the config's model entry (the server-option
-  ' words config.vb stores; python: --thinking-loop-tokens default 256,
-  ' --thinking-max-codeblocks default 0 — GUARDS.md)
+  ' the thinking-guard knobs: the config's model entry first, then the
+  ' command line (python: file words then cli words — the command line
+  ' wins); a null text keeps the default (GUARDS.md M4b)
   Dim grLoopText As Pointer = 0
   Dim grBlocksText As Pointer = 0
   Dim grBudgetText As Pointer = 0
+  Dim grRoomText As Pointer = 0
   Dim swc As Integer = CfgServerOptionCount()
   Dim swi As Integer = 0
   While swi < swc Do
@@ -554,11 +557,27 @@ Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integ
       If StrEq(sw, "--reasoning-budget-tokens") Then
         grBudgetText = CfgServerOptionWord(swi + 1)
       End If
+      If StrEq(sw, "--answer-room") Then
+        grRoomText = CfgServerOptionWord(swi + 1)
+      End If
     End If
     swi = swi + 1
   End While
+  If Not IsNull(g_cliLoopText) Then
+    grLoopText = g_cliLoopText
+  End If
+  If Not IsNull(g_cliBlocksText) Then
+    grBlocksText = g_cliBlocksText
+  End If
+  If Not IsNull(g_cliBudgetText) Then
+    grBudgetText = g_cliBudgetText
+  End If
+  If Not IsNull(g_cliRoomText) Then
+    grRoomText = g_cliRoomText
+  End If
   ChatSetThinkingGuard(grLoopText, grBlocksText)
   ChatSetThinkingBudget(grBudgetText)
+  ChatSetAnswerRoom(grRoomText)
   Dim tv(16) As Byte
   g_serveCreated = time(AddressOf(tv(0)))
   g_serveAlias = alias
@@ -585,12 +604,38 @@ End Function
 ' the CLI
 ' =============================================================================
 
+' A whole number >= 0 (python's budget_count / answer_room argparse types).
+Private Function MainCountOk(text As Pointer) As Boolean
+  If IsNull(text) Then
+    Return False
+  End If
+  Dim n As Long = 0
+  Dim sawDigit As Integer = 0
+  While text(n) <> 0 Do
+    Dim c As Integer = Long(text(n)) And 255
+    If (c < 48) Or (c > 57) Then
+      Return False
+    End If
+    sawDigit = 1
+    n = n + 1
+  End While
+  Return sawDigit = 1
+End Function
+
 Private Sub PrintUsage()
   Printf("verbose-basalt — native Basalt serve replacement\n")
-  Printf("Usage: verbose-basalt serve --config FILE [--engine BIN]\n")
+  Printf("Usage: verbose-basalt serve --config FILE [--engine BIN] [knobs]\n")
   Printf("       verbose-basalt --version | --help\n")
   Printf("\nBIN defaults to bin/basalt (the engine binary, relative to the\n")
   Printf("working directory). The config is basalt_config.json v2.\n")
+  Printf("\nThinking-guard knobs (the command line beats the config's model\n")
+  Printf("entry; python's server options):\n")
+  Printf("  --thinking-loop-tokens N     one token repeated this often ends the thinking (0: never)\n")
+  Printf("  --thinking-max-codeblocks N  N fenced blocks in the thinking end it (0: off)\n")
+  Printf("  --reasoning-budget-tokens N  the thinking's default budget (0: none)\n")
+  Printf("  --answer-room auto|N         tokens kept for the answer (auto: a quarter, min 512,\n")
+  Printf("                               at most half; 0: none)\n")
+  Printf("  --force-call-on-reopen       accepted; no effect — qwen4 does not think in blocks\n")
 End Sub
 
 Public Function main(argc As Integer, argv() As Pointer) As Integer
@@ -612,7 +657,7 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
     PrintUsage()
     Return 2
   End If
-  ' serve --config FILE [--engine BIN]
+  ' serve --config FILE [--engine BIN] [guard knobs]
   Dim configPath As Pointer = 0
   Dim engineBin As Pointer = 0
   Dim i As Integer = 2
@@ -633,8 +678,50 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
         End If
         engineBin = argv(i)
       Else
-        Printf("verbose-basalt: unknown serve option '%s'\n", argv(i))
-        Return 2
+        If (StrEq(argv(i), "--thinking-loop-tokens")) Or (StrEq(argv(i), "--thinking-max-codeblocks")) Or (StrEq(argv(i), "--reasoning-budget-tokens")) Then
+          i = i + 1
+          If i >= argc Then
+            Printf("verbose-basalt: %s needs a whole number >= 0\n", argv(i - 1))
+            Return 2
+          End If
+          If Not MainCountOk(argv(i)) Then
+            Printf("verbose-basalt: %s: expected a whole number >= 0, not '%s'\n", argv(i - 1), argv(i))
+            Return 2
+          End If
+          If StrEq(argv(i - 1), "--thinking-loop-tokens") Then
+            g_cliLoopText = argv(i)
+          End If
+          If StrEq(argv(i - 1), "--thinking-max-codeblocks") Then
+            g_cliBlocksText = argv(i)
+          End If
+          If StrEq(argv(i - 1), "--reasoning-budget-tokens") Then
+            g_cliBudgetText = argv(i)
+          End If
+        Else
+          If StrEq(argv(i), "--answer-room") Then
+            i = i + 1
+            If i >= argc Then
+              Printf("verbose-basalt: --answer-room needs auto or a whole number >= 0\n")
+              Return 2
+            End If
+            If Not StrEq(argv(i), "auto") Then
+              If Not MainCountOk(argv(i)) Then
+                Printf("verbose-basalt: --answer-room: expected auto or a whole number >= 0, not '%s'\n", argv(i))
+                Return 2
+              End If
+            End If
+            g_cliRoomText = argv(i)
+          Else
+            If StrEq(argv(i), "--force-call-on-reopen") Then
+              ' python accepts it for every model; qwen4 does not think in
+              ' blocks, so the mechanism never fires here (GUARDS.md M4b)
+              g_cliForceCall = 1
+            Else
+              Printf("verbose-basalt: unknown serve option '%s'\n", argv(i))
+              Return 2
+            End If
+          End If
+        End If
       End If
     End If
     i = i + 1

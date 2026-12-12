@@ -199,10 +199,55 @@ missing is the guard state, the clean-point APIs, the config knobs, and
     continuation pass (the room cap therefore costs no wrap-up yet); the
     room-cap log names "auto" (the answer-room knob itself is M4b).
     Tests: the budget fires, the request field wins, zero is no cap.
-  - **M4b — still open:** `force_call_on_reopen` + the forced-call opening
-    + `one_call`; `reasoning_ban` via the bias key; `thinking_temperature`
-    phase sampling; the grammar guard; CLI flags alongside the config
-    keys; the batch (non-stream) path guards; the answer-room knob.
+  - **M4b — LANDED (the qwen4-relevant parts).**
+    - answer-room knob: ChatSetAnswerRoom ("auto" = a quarter, min 512, at
+      most half; a whole number N = min(N, cap - 1); 0 = none — python's
+      answer_reserve); ChatResolveBudget and ChatWrapUpFits take the
+      reserve from it; the budget log names the mode (python prints the
+      option itself). Fed from the config's answer-room word and the CLI.
+    - thinking_temperature phase sampling: the request's field rides the
+      wire as think_temp + think_close (the close tag's live TkControlId —
+      the engine's phase machine samples at think_temp inside the block and
+      ends the pass on the close tag; qwen4exp implements it:
+      decode/verify/sampling.cpp). The pass words are chosen per pass: a
+      pass starting inside the thinking carries the think keys, the answer
+      phase drops them (python's in_thinking/phase_thinking + the key
+      strip). python's resumed shape lands: a phase pass that ends with the
+      parser out of the thinking and room left continues on the base words
+      (the seg rides the cumulative reply; no extra ids, no log).
+      Divergences: temperature is not rewritten to think_temp on the wire
+      (the engine's phase machine switches on think_temp itself);
+      think_close_seq stays parked (qwen4's close is the single special
+      token the id names); a non-number/negative thinking_temperature is
+      ignored (python's validation refuses the request); no stop_soon
+      pacing (the engine's close-tag stop ends the pass itself).
+    - CLI flags alongside the config keys (python's server options):
+      --thinking-loop-tokens/--thinking-max-codeblocks/--reasoning-
+      budget-tokens/--answer-room/--force-call-on-reopen on the serve
+      command line, validated (whole numbers >= 0; auto), command line
+      beating the config (python: file words then cli words).
+      --force-call-on-reopen is accepted and inert (see below).
+    - The server-option ride FIXED: the config's non-engine words
+      (--thinking-loop-tokens & co.) no longer ride the engine argv —
+      python's split is argparse's (a word the server parses is its own),
+      and the engine treats an unknown flag as an ERROR (arguments.cpp),
+      so the ride would have refused the start on the deployment's config.
+    - NOT ported, with reasons (all block-dialect or plumbing-bound):
+      force_call_on_reopen + the forced-call opening + one_call (qwen4's
+      thinks_in_blocks is False and forced_call_ends_reply is False — the
+      mechanism never fires; verbose-basalt also has no forced-call
+      machinery yet); reasoning_ban (qwen4's is "" — the bias plumbing has
+      no caller); the grammar guard (needs request grammar specs, which
+      verbose-basalt has no plumbing for; gprompt= rides EngIdOpts when it
+      comes); the batch (non-stream) path guards (the batch path has no
+      per-token parser to gate — OpenCode streams; restructuring it is
+      P0.6+ work); answer-now (live registry), quoted-marker and
+      stop-id continuations (the parser holds no stop strings yet, M1's
+      documented gap).
+    - Tests: the phase words on the wire (the mock's genid_sam echo), the
+      phase resume, the answer-room cap moving the budget fire (fixed 30
+      vs auto over a cap of 40), the CLI validation; guards 12/12, full
+      suite 10/10 three consecutive runs.
 
 ## Config surface (python parity)
 
@@ -212,7 +257,7 @@ missing is the guard state, the clean-point APIs, the config knobs, and
 | thinking-max-codeblocks          | 0 (off)| M1        |
 | reasoning-budget-tokens          | 0 (none)| M4        |
 | answer-room                      | auto    | M4        |
-| force-call-on-reopen (CLI only)  | off     | M4        |
+| force-call-on-reopen (CLI only)  | off     | M4 (accepted, inert: qwen4) |
 | temperature/top-p/top-k/min-p/penalties/seed (sampling defaults) | model file | P0.6 (separate) |
 
 0 = off everywhere it means off; negative values clamp to 0.

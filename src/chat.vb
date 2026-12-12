@@ -131,6 +131,7 @@ Private Static g_grScan(2120) As Byte          ' carry + this piece's bytes, for
 Private Static g_grBudgetDefault As Long = 0   ' the config's thinking budget (0: none)
 Private Static g_grThought As Long = 0         ' the reasoning tokens fed this request
 Private Static g_grBudget As Long = 0          ' this request's resolved budget (0: none)
+Private Static g_grAnswerRoom As Long = -2     ' the answer reserve: -2 auto, -1 none, >= 0 fixed
 Private Static g_grErrBuf(96) As Byte          ' a budget-field error's message
 
 ' --- M3: the wrap continuation (GUARDS.md). A fired guard with a held
@@ -153,6 +154,13 @@ Private Static g_stWrapsDone As Integer = 0     ' continuations completed after 
 Private Static g_stEndedOnFire As Integer = 0   ' the stream ended on a fire that did not continue
 Private Static g_grPassStopped As Integer = 0   ' this pass fired: the pump stops draining it
 Private Static g_stWrapReason(160) As Byte      ' the fire's reason, for the wrap's log line
+' thinking_temperature phase sampling (python, M4b): the request's thinking
+' block runs at its own temperature — the engine's phase machine watches the
+' picks, samples at think_temp inside the block and ends the pass on the
+' close tag (think_close), so the next pass takes the answer phase's words.
+Private Static g_stPhaseThink As Integer = 0     ' the request set thinking_temperature (1)
+Private Static g_stPhaseWords As Pointer = 0     ' the base words + think_temp/think_close
+Private Static g_stPassWasThinking As Integer = 0 ' the pass started inside the thinking
 Private Static g_wrapFixIds(15) As Long         ' the wrap-up sentence's ids (real pack)
 Private Static g_wrapFixGuard As Long = 248069  ' the close id the fixture was computed for
 Private Static g_wrapFixN As Integer = 0        ' the fixture's id count (0: not filled)
@@ -186,6 +194,72 @@ Public Sub ChatSetThinkingBudget(budgetText As Pointer)
     End If
     g_grBudgetDefault = v
   End If
+End Sub
+
+' The answer room (python's --answer-room, M4b): "auto" (a quarter of the
+' cap, at least 512, at most half) or a whole number of tokens kept for
+' closing the thinking and the answer (0: none). Null keeps the default;
+' python's argparse refuses a negative, a config word that is not a number
+' reads as none here.
+Public Sub ChatSetAnswerRoom(text As Pointer)
+  If IsNull(text) Then
+    Return
+  End If
+  If StrEq(text, "auto") Then
+    g_grAnswerRoom = -2
+    Return
+  End If
+  Dim v As Long = ChatParseWordNum(text)
+  If v < 0 Then
+    v = 0
+  End If
+  g_grAnswerRoom = v
+End Sub
+
+' python's answer_reserve: the tokens of a thinking reply's cap kept for
+' its answer. auto: 0 under the min cap, else a quarter at least 512 and at
+' most half; a fixed room: min(N, cap - 1) (thinking keeps at least one
+' token); none: 0.
+Private Function ChatAnswerReserve(maxNew As Long) As Long
+  If g_grAnswerRoom = -1 Then
+    Return 0
+  End If
+  If g_grAnswerRoom >= 0 Then
+    Dim fx As Long = g_grAnswerRoom
+    If fx > (maxNew - 1) Then
+      fx = maxNew - 1
+    End If
+    If fx < 0 Then
+      fx = 0
+    End If
+    Return fx
+  End If
+  If maxNew < 32 Then
+    Return 0
+  End If
+  Dim res As Long = maxNew / 4
+  If res < 512 Then
+    res = 512
+  End If
+  Dim halfCap As Long = maxNew / 2
+  If res > halfCap Then
+    res = halfCap
+  End If
+  Return res
+End Function
+
+' The answer-room's text for the budget log line (python prints the option
+' itself: "auto" or the number).
+Private Sub ChatAnswerRoomText(ByRef buf As Pointer)
+  If g_grAnswerRoom = -2 Then
+    buf = "auto"
+    Return
+  End If
+  If g_grAnswerRoom = -1 Then
+    buf = "0"
+    Return
+  End If
+  buf = ChatLongStr(ByRef g_stArena, g_grAnswerRoom)
 End Sub
 
 ' 1 when a guard fired (the HTTP layer's finish override reads it too).
@@ -248,21 +322,10 @@ End Sub
 ' python's wrap_up_fits: whether the cap holds the wrap-up past its answer's
 ' reserve (a smaller cap closes the thinking with the bare close). The
 ' wrap-up costs 16 ids: the fixture sentence (15) + the close tag (1);
-' qwen4's answer_lead is "". The reserve is answer_budget's (a quarter of
-' the cap, min 512, at most half; 0 under the min cap).
+' qwen4's answer_lead is "". The reserve is answer_budget's (the
+' answer-room knob: auto / fixed / none).
 Private Function ChatWrapUpFits(maxNew As Long) As Boolean
-  Dim reserve As Long = 0
-  If maxNew >= 32 Then
-    reserve = maxNew / 4
-    If reserve < 512 Then
-      reserve = 512
-    End If
-    Dim halfCap As Long = maxNew / 2
-    If reserve > halfCap Then
-      reserve = halfCap
-    End If
-  End If
-  Return (maxNew - reserve - 16) >= 1
+  Return (maxNew - ChatAnswerReserve(maxNew) - 16) >= 1
 End Function
 
 ' What a fired breaker does (python's wrap). With a held handle and room
@@ -401,17 +464,7 @@ Private Function ChatResolveBudget(reqDoc As JsonDoc, reqId As Integer, maxNew A
     budget = g_grBudgetDefault
   End If
   If (thinking = 1) And (budget > 0) Then
-    Dim reserve As Long = 0
-    If maxNew >= 32 Then
-      reserve = maxNew / 4
-      If reserve < 512 Then
-        reserve = 512
-      End If
-      Dim halfCap As Long = maxNew / 2
-      If reserve > halfCap Then
-        reserve = halfCap
-      End If
-    End If
+    Dim reserve As Long = ChatAnswerReserve(maxNew)
     If reserve > 0 Then
       Dim room As Long = maxNew - reserve
       ' python's answer_budget: the wrap-up written at the limit comes out
@@ -428,8 +481,13 @@ Private Function ChatResolveBudget(reqDoc As JsonDoc, reqId As Integer, maxNew A
         Dim b2 As Pointer = " tokens, output cap "
         rn = ChatCopy(AddressOf(g_grReason(0)), rn, b2, Long(StrLen(b2)))
         rn = ChatPutNum(AddressOf(g_grReason(0)), rn, maxNew)
-        Dim b3 As Pointer = " (answer-room auto)"
+        Dim b3 As Pointer = " (answer-room "
         rn = ChatCopy(AddressOf(g_grReason(0)), rn, b3, Long(StrLen(b3)))
+        Dim rt As Pointer = 0
+        ChatAnswerRoomText(ByRef rt)
+        rn = ChatCopy(AddressOf(g_grReason(0)), rn, rt, Long(StrLen(rt)))
+        Dim b4 As Pointer = ")"
+        rn = ChatCopy(AddressOf(g_grReason(0)), rn, b4, Long(StrLen(b4)))
         g_grReason(rn) = 0
         ChatLogLine(AddressOf(g_grReason(0)))
       End If
@@ -2237,6 +2295,7 @@ Public Function ChatStreamBegin(ByRef a As Arena, reqDoc As JsonDoc, reqId As In
   g_stWrapsDone = 0
   g_stEndedOnFire = 0
   g_grPassStopped = 0
+  g_stPassWasThinking = 0
 
   ' --- 1. normalize ---
   Dim rc As Integer = ReqNormalize(ByRef a, reqDoc, reqId)
@@ -2298,6 +2357,32 @@ Public Function ChatStreamBegin(ByRef a As Arena, reqDoc As JsonDoc, reqId As In
   End If
   If g_stOpts.cutCount > 0 Then
     g_stOpts.cuts = CQ4CutsPtr()
+  End If
+
+  ' --- thinking_temperature phase sampling (python, M4b): the request's
+  ' thinking block runs at its own temperature. The base words carry no
+  ' think key (the answer phase's); the phase words add think_temp + the
+  ' close tag's id (the engine's phase machine samples at think_temp
+  ' inside the block and ends the pass on the close tag). A non-number or
+  ' a negative reads as absent (python's validation refuses the request;
+  ' M4b ignores the key). think_close_seq stays parked: qwen4's close tag
+  ' is the single special token the id names.
+  g_stPhaseThink = 0
+  g_stPhaseWords = 0
+  Dim ttId As Integer = JsonGet(ByRef reqDoc, reqId, "thinking_temperature")
+  If ttId >= 0 Then
+    Dim ttV As Double = 0.0
+    Dim ttI As Long = 0
+    If ChatNumOf(reqDoc, ttId, ByRef ttV, ByRef ttI) = 1 Then
+      If ttV >= 0.0 Then
+        Dim ccId As Long = Long(TkControlId(TK_SLOT_THINK_CLOSE))
+        If ccId > 0 Then
+          g_stPhaseThink = 1
+          g_stPhaseWords = ChatAppendWord(ByRef a, g_stOpts.samplingWords, "think_temp", ChatFmtDouble(ByRef a, ttV))
+          g_stPhaseWords = ChatAppendWord(ByRef a, g_stPhaseWords, "think_close", ChatLongStr(ByRef a, ccId))
+        End If
+      End If
+    End If
   End If
 
   ' --- the reply parser + the SSE identity ---
@@ -2400,7 +2485,15 @@ Public Function ChatStreamRun(pumpCb As FuncPtr(arg As Pointer) As Integer, pump
     If io.maxNew < 1 Then
       io.maxNew = 1
     End If
+    ' the phase words: a pass that starts inside the thinking runs at the
+    ' request's thinking temperature (python's in_thinking/phase_thinking);
+    ' the answer phase takes the base words
+    g_stPassWasThinking = 0
     io.samplingWords = g_stOpts.samplingWords
+    If (g_stPhaseThink = 1) And (CQ4StreamInReasoning() = 1) Then
+      g_stPassWasThinking = 1
+      io.samplingWords = g_stPhaseWords
+    End If
     io.handle = g_stHandle
     io.moreIds = g_stReplyIds
     io.moreN = g_stReplyN
@@ -2410,10 +2503,28 @@ Public Function ChatStreamRun(pumpCb As FuncPtr(arg As Pointer) As Integer, pump
       Return rc
     End If
     If g_stWrapping = 0 Then
-      Return rc
-    End If
-    If ChatWrapContinue() <> 0 Then
-      Return rc    ' no room: python's break — the stream ends at "length"
+      ' python's resumed shape: a phase pass the engine ended on the close
+      ' tag (think_close stops it), the parser out of the thinking and
+      ' room left — the next pass continues in the answer phase: the seg
+      ' rides the cumulative reply, no extra ids, no log
+      Dim resumeNow As Integer = 0
+      If (g_stPassWasThinking = 1) And (g_stGenN < g_stOpts.maxNew) Then
+        If (ChatStreamDrainRing() = 0) And (ChatStreamFeedRanges() = 0) Then
+          If CQ4StreamInReasoning() = 0 Then
+            resumeNow = 1
+          End If
+        End If
+      End If
+      If resumeNow = 1 Then
+        ChatReplyAppend(g_stPassIds, g_stPassN)
+        g_stPassN = 0
+      Else
+        Return rc
+      End If
+    Else
+      If ChatWrapContinue() <> 0 Then
+        Return rc    ' no room: python's break — the stream ends at "length"
+      End If
     End If
   End While
 End Function

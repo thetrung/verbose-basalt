@@ -69,6 +69,8 @@ Private Static g_genIdHandle As Long = 0
 Private Static g_genIdMaxNew As Long = -1
 Private Static g_genIdMoreBuf(32768) As Byte
 Private Static g_genIdMoreLen As Long = 0
+Private Static g_genIdSamBuf(256) As Byte
+Private Static g_genIdSamLen As Long = 0
 
 ' The max_new above which a GENT answers ERR context_overflow (1000 by
 ' default; MOCK_OVERFLOW_ABOVE raises it for the unset-max_tokens tests,
@@ -619,6 +621,10 @@ Private Sub MockEchoGenId()
   pos = pos + 1
   pos = MockPutStr(AddressOf(buf(0)), pos, "genid_more=")
   pos = MockPutStr(AddressOf(buf(0)), pos, AddressOf(g_genIdMoreBuf(0)))
+  buf(pos) = 32
+  pos = pos + 1
+  pos = MockPutStr(AddressOf(buf(0)), pos, "genid_sam=")
+  pos = MockPutStr(AddressOf(buf(0)), pos, AddressOf(g_genIdSamBuf(0)))
   buf(pos) = 10
   pos = pos + 1
   MockFlush(AddressOf(buf(0)), pos)
@@ -915,6 +921,8 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
               maxNewG = 0
             End If
             g_moreN = 0
+            g_genIdSamLen = 0
+            g_genIdSamBuf(0) = 0
             Dim handleG As Long = -1
             While posG < ll Do
               While line(posG) = 32 Do
@@ -946,9 +954,37 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
                 End If
                 Break
               Else
+                Dim ws As Long = posG
                 While (posG < ll) And (line(posG) <> 32) Do
                   posG = posG + 1
                 End While
+                ' a k=v key word (not the handle, not the csv): the echo's
+                ' sam — the wire's sampling keys, in order
+                Dim hasEq As Integer = 0
+                Dim wk As Long = ws
+                While wk < posG Do
+                  If line(wk) = 61 Then
+                    hasEq = 1
+                    Break
+                  End If
+                  wk = wk + 1
+                End While
+                If hasEq = 1 Then
+                  Dim wkc As Integer = Integer(posG - ws)
+                  If (g_genIdSamLen + Long(wkc) + 1) < 250 Then
+                    If g_genIdSamLen > 0 Then
+                      g_genIdSamBuf(g_genIdSamLen) = 44   ' comma: an INFO value ends at a space
+                      g_genIdSamLen = g_genIdSamLen + 1
+                    End If
+                    Dim ki As Integer = 0
+                    While ki < wkc Do
+                      g_genIdSamBuf(g_genIdSamLen) = line(ws + Long(ki))
+                      g_genIdSamLen = g_genIdSamLen + 1
+                      ki = ki + 1
+                    End While
+                    g_genIdSamBuf(g_genIdSamLen) = 0
+                  End If
+                End If
               End If
             End While
             ' record the line's facts for the echo (MOCK_ECHO_GENT)
