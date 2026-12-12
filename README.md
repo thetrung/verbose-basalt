@@ -9,6 +9,103 @@ Sibling repos: `verbose-http` (HTTP server lib), `verbose-curl` (client).
 The engine itself is NOT rewritten (264k LOC C++/CUDA); this repo replaces
 the 23.7k LOC Python `serve/` tree of `Forks/basalt`.
 
+## Usage
+
+If you run Basalt's Python server today, this is a drop-in replacement: same
+config file, same endpoints on the same port, no Python/uv/pip at runtime.
+
+### 1. Get the binary
+
+Download the prebuilt `verbose-basalt-<ver>-linux-x86_64` from the
+[releases page](https://github.com/thetrung/verbose-basalt/releases), or build
+from source. Building needs the `verbose-lang` compiler and the sibling
+`verbose-http` repo (override the paths in the makefile if they live elsewhere):
+
+```sh
+make build          # -> ./verbose-basalt
+```
+
+### 2. Runtime dependencies
+
+- The **Basalt C++ engine** (`bin/basalt`). verbose-basalt supervises it as a
+  child process but does not bundle it — point `--engine` at it.
+- A **model pack** (`.basalt`), e.g. `Qwen4-35B-A3B-NVFP4.basalt`.
+- An NVIDIA GPU with CUDA (the engine does the inference).
+
+### 3. Configure
+
+verbose-basalt reads the **same `basalt_config.json` (v2) as the Python
+server**. Relative `model` paths resolve against the config file's directory.
+
+```json
+{
+  "version": 2,
+  "models": [
+    { "model": "models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4",
+      "gpu": 0, "kv": "int8", "max-context": 1048576 }
+  ],
+  "server": { "port": 8080 }
+}
+```
+
+- `model` — path to the `.basalt` pack.
+- `alias` — the model id clients request (served as-is).
+- `gpu`, `kv`, `max-context` and the other model keys — forwarded to the engine.
+- `server.port` / `server.host` — listen address (defaults `8080` / `127.0.0.1`).
+
+### 4. Run
+
+```sh
+./verbose-basalt serve --config basalt_config.json --engine /path/to/bin/basalt
+```
+
+`--engine` defaults to `bin/basalt` relative to the working directory.
+verbose-basalt spawns the engine itself and binds `:8080` only once the engine
+reports `READY` (a warm load takes ~20-45 s). The engine's own log lands in
+`~/.cache/verbose-basalt/engine.log`; the server's log goes to stdout.
+
+### 5. Endpoints
+
+- `POST /v1/chat/completions` — OpenAI-compatible, SSE streaming
+- `GET  /v1/models`
+- `GET  /health`
+
+(Anthropic `/v1/messages` is on the P1 roadmap, not yet served.)
+
+### 6. Deploy as a systemd service
+
+This is how it runs in production:
+
+```ini
+# ~/.config/systemd/user/basalt-server.service
+[Unit]
+Description=Basalt server — verbose-basalt
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/verbose-basalt
+ExecStart=/path/to/verbose-basalt serve --config /path/to/serve.json --engine /path/to/bin/basalt
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now basalt-server.service
+```
+
+### Migrating from the Python server
+
+- **Same config** — point verbose-basalt at your existing `basalt_config.json`.
+- **Same endpoints on the same port** — clients (opencode, etc.) need no changes.
+- Stop the Python service and start verbose-basalt. **VRAM is exclusive**: the
+  two servers cannot coexist on one GPU.
+- You drop the entire Python/uv/pip runtime.
+
 ## Target first: Qwen4-35B-A3B
 
 qwen4-first scope (see `Documents/BASALT_VERBOSE_REWRITE.md`):
@@ -77,9 +174,10 @@ qwen4-first scope (see `Documents/BASALT_VERBOSE_REWRITE.md`):
 - Tests: +12 (`tests/test_config.vb`) against the mock engine's new
   `--list-flags`. 24 tests, 3/3 suites, two consecutive green runs.
 
-Still Python-today: the running service is Basalt's Python server under
-`systemd --user basalt-server.service`. Next: P0.4 tokenizer/chat
-encoder, P0.5 API.
+The swap is complete: `systemd --user basalt-server.service` now runs
+verbose-basalt (released as v0.1.0), serving Qwen4-35B-A3B on `:8080` — see the
+Usage section above. The Python server is kept as a rollback
+(`basalt-server.service.python.bak`).
 
 ## Build / test
 
