@@ -596,10 +596,29 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
         If nbytes < 0 Then
           nbytes = 0
         End If
+        Dim origNbytes As Long = nbytes
         If nbytes > 65536 Then
           nbytes = 65536
         End If
         MockReadExact(0, AddressOf(g_prompt(0)), nbytes)
+        If origNbytes > nbytes Then
+          ' Drain the excess: the parent writes all origNbytes to our stdin,
+          ' and unread pipe bytes block its write once the pipe fills (a
+          ' deadlock for any prompt over ~64 KiB). Consume and discard.
+          Dim drainLeft As Long = origNbytes - nbytes
+          Dim drainBuf(4096) As Byte
+          While drainLeft > 0 Do
+            Dim dchunk As Long = drainLeft
+            If dchunk > 4096 Then
+              dchunk = 4096
+            End If
+            Dim dr As Long = read(0, AddressOf(drainBuf(0)), dchunk)
+            If dr <= 0 Then
+              Break
+            End If
+            drainLeft = drainLeft - dr
+          End While
+        End If
         g_promptLen = nbytes
         MockScanScript()
         If maxNew > g_overflowAbove Then

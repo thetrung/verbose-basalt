@@ -373,7 +373,13 @@ End Function
 
 ' POST /v1/chat/completions — the body through the pipeline, the answer out.
 Private Function ServeChat(ByRef conn As HttpConn, req As HttpRequest) As Integer
-  Dim a As Arena = ArenaCreate(8388608)
+  ' The arena is sized by the body: the JSON parse pre-allocates its node
+  ' pool up front (n/2 nodes x ~72 bytes, about 36x the body), the body is
+  ' copied in, and the template encode copies the message texts again. A
+  ' fixed arena turns every big conversation into an arena OOM — which the
+  ' runtime exits on, taking the server down with it. MaxBody (16 MiB)
+  ' bounds the worst case at ~776 MiB.
+  Dim a As Arena = ArenaCreate(Long(req.BodyLen) * 48 + 8388608)
   ' the body aliases the connection's read buffer, NUL-termination unknown:
   ' copy it into the arena, terminated
   Dim bodyCopy As Pointer = ArenaAllocBytes(ByRef a, req.BodyLen + 1)
