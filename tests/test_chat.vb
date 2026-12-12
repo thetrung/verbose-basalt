@@ -652,3 +652,52 @@ Test "chat: big tool-call arguments in the history survive"
   ArenaDestroy(ByRef a)
   TEnd()
 End Test
+
+Private Sub TCopy(buf As Pointer, ByRef pos As Long, lit As Pointer)
+  Dim i As Integer = 0
+  Dim n As Integer = Integer(StrLen(lit))
+  While i < n Do
+    buf(pos) = lit(i)
+    pos = pos + 1
+    i = i + 1
+  End While
+End Sub
+
+Private Function TBuildBigRequest(n As Integer) As Pointer
+  ' n messages: n-1 filler user turns, the last one carrying the MOCKTOK
+  ' script, so the mock answers deterministically
+  Dim buf As Pointer = Malloc(20000)
+  If IsNull(buf) Then
+    Return 0
+  End If
+  Dim pos As Long = 0
+  TCopy(buf, ByRef pos, "{\"messages\": [")
+  Dim k As Integer = 0
+  While k < (n - 1)
+    TCopy(buf, ByRef pos, "{\"role\": \"user\", \"content\": \"m\"}, ")
+    k = k + 1
+  End While
+  TCopy(buf, ByRef pos, "{\"role\": \"user\", \"content\": \"MOCKTOK 20,6,21\"}], \"max_tokens\": 10}")
+  buf(pos) = 0
+  Return buf
+End Function
+
+Test "chat: conversations past the old 256-message cap are served"
+  Assert TSetup() = 0
+  Dim a As Arena = ArenaCreate(8388608)
+  Dim out As ChatOut
+  ' 300 messages: the old REQ_MAX_MSGS/CQ4_MAX_MSGS (256) refused this with
+  ' "too many messages" — a real long-running agent session crossed the cap
+  ' mid-edit and the server answered 400 while python (no cap) kept serving.
+  Dim req As Pointer = TBuildBigRequest(300)
+  If IsNull(req) Then
+    ArenaDestroy(ByRef a)
+    Assert 0, "req alloc"
+  End If
+  Assert TRunChat(ByRef a, req, ByRef out) = 0
+  Assert out.status = 200
+  Assert TFindStr(out.body, out.bodyLen, "\"content\": \"hello\"") >= 0
+  Free(req)
+  ArenaDestroy(ByRef a)
+  TEnd()
+End Test

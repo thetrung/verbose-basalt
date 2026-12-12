@@ -56,8 +56,15 @@ Public Static CQ4_ERR_THINK As Integer = -5   ' thinking controls conflict / inv
 Public Static CQ4_ERR_RANGE As Integer = -6   ' pools exhausted
 Public Static CQ4_ERR_JSON As Integer = -7    ' malformed input DOM
 
-Public Static CQ4_MAX_SEGS As Integer = 4096
-Public Static CQ4_MAX_MSGS As Integer = 256
+' Sanity bounds for the fixed pools below. Python caps nothing; MaxBody
+' (16 MiB) bounds the input, so these only guard the static arrays — a
+' session would need ~65K messages (or ~262K text segments) to hit them.
+' The old 256-message cap refused a real long-running agent session
+' mid-edit ("too many messages"); the pools now scale with it.
+Public Static CQ4_MAX_SEGS As Integer = 262144
+Public Static CQ4_MAX_MSGS As Integer = 65536
+' consecutive tool results in one turn (the run pools are (256))
+Public Static CQ4_MAX_TOOLRUN As Integer = 256
 Public Static CQ4_MAX_CALLS As Integer = 64
 Public Static CQ4_MAX_TOOLS As Integer = 64
 
@@ -73,19 +80,19 @@ Private Static CQ4_VIDEO_SPAN As Pointer = "<|vision_start|><|video_pad|><|visio
 Private Static CQ4_AUDIO_SPAN As Pointer = "<|audio_start|><|audio_pad|><|audio_end|>"
 
 ' --- segment pool (module-static; strings live in the caller's arena) ---
-Private Static g_q4SegText(4096) As Pointer
-Private Static g_q4SegAllow(4096) As Integer
-Private Static g_q4SegTrain(4096) As Integer
-Private Static g_q4SegTag(4096) As Pointer
+Private Static g_q4SegText(262144) As Pointer
+Private Static g_q4SegAllow(262144) As Integer
+Private Static g_q4SegTrain(262144) As Integer
+Private Static g_q4SegTag(262144) As Pointer
 Private Static g_q4SegCount As Integer = 0
 
 ' --- scratch segment pool: the assistant content block is rendered here
 ' first and flushed after the think block (Python renders it into a local
 ' list and extends the segment list after the think block) ---
-Private Static g_q4ScrText(4096) As Pointer
-Private Static g_q4ScrAllow(4096) As Integer
-Private Static g_q4ScrTrain(4096) As Integer
-Private Static g_q4ScrTag(4096) As Pointer
+Private Static g_q4ScrText(262144) As Pointer
+Private Static g_q4ScrAllow(262144) As Integer
+Private Static g_q4ScrTrain(262144) As Integer
+Private Static g_q4ScrTag(262144) As Pointer
 Private Static g_q4ScrCount As Integer = 0
 Private Static g_q4ScrOn As Integer = 0
 
@@ -102,8 +109,9 @@ Private Static g_q4Err(512) As Byte
 Private Static g_q4Failed As Integer = 0
 
 ' --- message pool (DOM node ids + normalized roles) ---
-Private Static g_q4MsgIds(256) As Integer
-Private Static g_q4Role(256) As Integer
+Private Static g_q4MsgIds(65536) As Integer
+Private Static g_q4Role(65536) As Integer
+Private Static g_q4Plan(65538) As Integer
 Private Static g_q4MsgCount As Integer = 0
 
 ' --- assistant tool-call id map (tool-result reordering) ---
@@ -1234,9 +1242,8 @@ Public Function CQ4Encode(ByRef a As Arena, doc As JsonDoc, msgsId As Integer, t
   ' it is always a leading system turn, and tools always target index 0
   ' (the effort turn when present, else the first system turn, else a
   ' synthesised empty one).
-  Dim plan(258) As Integer
   Dim planCount As Integer = 0
-  plan(planCount) = -2
+  g_q4Plan(planCount) = -2
   planCount = planCount + 1
   If (hasTools > 0) And (g_q4MsgCount = 0) Then
     ' no first system turn to host: the effort turn hosts the tools
@@ -1248,7 +1255,7 @@ Public Function CQ4Encode(ByRef a As Arena, doc As JsonDoc, msgsId As Integer, t
   End If
   mi = 0
   While mi < g_q4MsgCount Do
-    plan(planCount) = mi
+    g_q4Plan(planCount) = mi
     planCount = planCount + 1
     mi = mi + 1
   End While
@@ -1266,7 +1273,7 @@ Public Function CQ4Encode(ByRef a As Arena, doc As JsonDoc, msgsId As Integer, t
     If g_q4Failed = 1 Then
       Break
     End If
-    Dim entry As Integer = plan(p)
+    Dim entry As Integer = g_q4Plan(p)
     If entry = -2 Then
       ' the effort turn; tools ride it when present
       Dim tForEffort As Integer = -1
@@ -1307,11 +1314,11 @@ Public Function CQ4Encode(ByRef a As Arena, doc As JsonDoc, msgsId As Integer, t
     g_q4RunCount = 0
     Dim unresolved As Integer = 0
     While p < planCount Do
-      Dim e2 As Integer = plan(p)
+      Dim e2 As Integer = g_q4Plan(p)
       If (e2 < 0) Or (g_q4Role(e2) <> CQ4_ROLE_TOOL) Then
         Break
       End If
-      If g_q4RunCount >= CQ4_MAX_MSGS Then
+      If g_q4RunCount >= CQ4_MAX_TOOLRUN Then
         CQ4Fail(CQ4_ERR_RANGE, "too many tool results")
         Break
       End If

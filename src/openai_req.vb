@@ -68,7 +68,9 @@ Public Static REQ_OK As Integer = 0
 Public Static REQ_ERR As Integer = -1        ' 400 invalid_request_error
 Public Static REQ_ERR_RANGE As Integer = -2  ' pools exhausted (500 family)
 
-Public Static REQ_MAX_MSGS As Integer = 256
+' Sanity bound only (Python caps nothing; MaxBody bounds the input) — the
+' old 256 refused a real long-running agent session mid-edit.
+Public Static REQ_MAX_MSGS As Integer = 65536
 Public Static REQ_MAX_TOOLS As Integer = 64
 
 Public Structure ReqNorm
