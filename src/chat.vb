@@ -111,11 +111,13 @@ Private Static g_stOpts As EngGenOpts
 Private Static g_stPrompt As Pointer = 0
 Private Static g_stPromptLen As Long = 0
 
-' --- the thinking guards (GUARDS.md M1; python service.py run()'s loop
+' --- the thinking guards (GUARDS.md M1+M3; python service.py run()'s loop
 ' breakers): a thinking block that repeats one token, or completes fenced
-' code blocks past its cap, ends at the next clean point — the engine gets
-' STOP, the close tag is written, the reply finishes "length". The budget,
-' the reopen force and the continuation pass are later milestones. ---
+' code blocks past its cap, or reaches its budget, ends at the next clean
+' point — the engine gets STOP and the reply either CONTINUES on a held-
+' handle pass (M3: the close/wrap-up is written, the model answers) or,
+' with no room for the answer, finishes "length" (M1's circuit). The reopen
+' force and the phase sampling are later milestones. ---
 Private Static g_grLoopTokens As Long = 256    ' one token run this long ends the thinking (0: off)
 Private Static g_grMaxBlocks As Integer = 0    ' completed ``` blocks in the thinking end it (0: off)
 Private Static g_grRunId As Long = -1          ' the token the thinking is repeating
@@ -130,6 +132,30 @@ Private Static g_grBudgetDefault As Long = 0   ' the config's thinking budget (0
 Private Static g_grThought As Long = 0         ' the reasoning tokens fed this request
 Private Static g_grBudget As Long = 0          ' this request's resolved budget (0: none)
 Private Static g_grErrBuf(96) As Byte          ' a budget-field error's message
+
+' --- M3: the wrap continuation (GUARDS.md). A fired guard with a held
+' handle and room for the answer CLOSES the thinking and CONTINUES the
+' reply (python's wrap): the pass's seg ids plus the written extra ids ride
+' the next GEN #handle line, and the model answers instead of the stream
+' ending. g_stGenN is python's n; the pass/reply accumulators carry the
+' ids; g_stWrapping marks the pending continuation. ---
+Private Static g_stHandle As Long = 0           ' the held prompt's handle (0: GENT fallback)
+Private Static g_stGenN As Long = 0             ' tokens generated this request, all passes
+Private Static g_stPassIds As Pointer = 0       ' Long[]: this pass's ids (the seg)
+Private Static g_stPassN As Long = 0
+Private Static g_stPassCap As Long = 0
+Private Static g_stReplyIds As Pointer = 0      ' Long[]: the cumulative reply (seg + extra)
+Private Static g_stReplyN As Long = 0
+Private Static g_stReplyCap As Long = 0
+Private Static g_stWrapping As Integer = 0      ' a guard fired with room: a pass follows
+Private Static g_stWrapWasBudget As Integer = 0 ' the fire was the budget's
+Private Static g_stWrapsDone As Integer = 0     ' continuations completed after the last fire
+Private Static g_stEndedOnFire As Integer = 0   ' the stream ended on a fire that did not continue
+Private Static g_grPassStopped As Integer = 0   ' this pass fired: the pump stops draining it
+Private Static g_stWrapReason(160) As Byte      ' the fire's reason, for the wrap's log line
+Private Static g_wrapFixIds(15) As Long         ' the wrap-up sentence's ids (real pack)
+Private Static g_wrapFixGuard As Long = 248069  ' the close id the fixture was computed for
+Private Static g_wrapFixN As Integer = 0        ' the fixture's id count (0: not filled)
 
 ' The guard knobs from the config's model entry (main.vb; the text words
 ' carry the numbers, null keeps the default: 256 loop tokens, 0 blocks).
@@ -219,30 +245,88 @@ Private Sub ChatGuardLog(reason As Pointer)
   ChatLogLine(AddressOf(body(0)))
 End Sub
 
-' What every breaker does when it fires (python's wrap, minus the
-' continuation pass M3 lands): stop the engine, drop the unread tokens,
-' write the think-close so the parser leaves the thinking.
-Private Sub ChatGuardStop()
+' python's wrap_up_fits: whether the cap holds the wrap-up past its answer's
+' reserve (a smaller cap closes the thinking with the bare close). The
+' wrap-up costs 16 ids: the fixture sentence (15) + the close tag (1);
+' qwen4's answer_lead is "". The reserve is answer_budget's (a quarter of
+' the cap, min 512, at most half; 0 under the min cap).
+Private Function ChatWrapUpFits(maxNew As Long) As Boolean
+  Dim reserve As Long = 0
+  If maxNew >= 32 Then
+    reserve = maxNew / 4
+    If reserve < 512 Then
+      reserve = 512
+    End If
+    Dim halfCap As Long = maxNew / 2
+    If reserve > halfCap Then
+      reserve = halfCap
+    End If
+  End If
+  Return (maxNew - reserve - 16) >= 1
+End Function
+
+' What a fired breaker does (python's wrap). With a held handle and room
+' for the answer, the thinking is closed and the reply CONTINUES (M3): the
+' pass ends, ChatWrapContinue writes the extra ids, logs python's line
+' (once the room check passed — python logs there, not here) and runs the
+' next pass. Without (no room, or the GENT fallback): the stream ends at
+' "length" (python's break writes and logs nothing; the GENT fallback
+' keeps the M1 circuit close visible instead). The budget's wrap turns the
+' budget off (python: budget = None — the wrap is the budget's last word).
+Private Sub ChatGuardFire(reason As Pointer, isBudget As Integer)
   g_grFired = 1
   g_grFences = 0
   g_grCarryN = 0
+  g_grPassStopped = 1
   EngStopRequest()
   ' drop what was not fed: the ring's remaining ids (the engine's last
-  ' tokens before the STOP land but are never read — python breaks out
-  ' of the token loop and closes), this tick's ranges and feed bytes
+  ' tokens before the STOP land but are never read — python breaks out of
+  ' the token loop and closes), this tick's ranges and feed bytes
   SpinLockAcquire(ByRef g_stLock)
   g_stIdsHead = 0
   g_stIdsN = 0
   SpinLockRelease(ByRef g_stLock)
   g_thinkRgN = 0
   g_stFeedLen = 0
-  ' write the think-close so the parser leaves the thinking (python's
-  ' extra for the looped wrap: the close tag alone)
-  Dim mb As Pointer = TkMarkBytes(TK_SLOT_THINK_CLOSE)
-  If Not IsNull(mb) Then
-    Dim frc As Integer = CQ4StreamFeed(mb, 4, 0)
-    If frc <> CQ4_OK Then
-      frc = 0   ' the close could not be written; the stop stands
+  If (g_stHandle > 0) And (g_stOpts.maxNew - g_stGenN >= 1) Then
+    ' python's wrap: close the thinking, continue into the answer
+    g_stWrapping = 1
+    g_stWrapWasBudget = isBudget
+    If isBudget = 1 Then
+      g_grBudget = 0
+    Else
+      ' the looped fire's reason rides to the wrap's log line
+      Dim wn As Long = 0
+      If Not IsNull(reason) Then
+        wn = ChatCopy(AddressOf(g_stWrapReason(0)), 0, reason, Long(StrLen(reason)))
+      End If
+      g_stWrapReason(wn) = 0
+    End If
+  Else
+    ' no room (or no handle): python's break — the stream ends at "length",
+    ' nothing written, nothing logged; the GENT fallback keeps the M1
+    ' circuit close visible instead
+    g_stEndedOnFire = 1
+    If g_stHandle = 0 Then
+      If isBudget = 1 Then
+        Dim bpn As Long = 0
+        Dim bnc1 As Pointer = "thinking budget reached ("
+        bpn = ChatCopy(AddressOf(g_grReason(0)), bpn, bnc1, Long(StrLen(bnc1)))
+        bpn = ChatPutNum(AddressOf(g_grReason(0)), bpn, g_grThought)
+        Dim bnc2 As Pointer = " tokens), ending it"
+        bpn = ChatCopy(AddressOf(g_grReason(0)), bpn, bnc2, Long(StrLen(bnc2)))
+        g_grReason(bpn) = 0
+        ChatLogLine(AddressOf(g_grReason(0)))
+      Else
+        ChatGuardLog(reason)
+      End If
+      Dim mb As Pointer = TkMarkBytes(TK_SLOT_THINK_CLOSE)
+      If Not IsNull(mb) Then
+        Dim frc As Integer = CQ4StreamFeed(mb, 4, 0)
+        If frc <> CQ4_OK Then
+          frc = 0   ' the close could not be written; the stop stands
+        End If
+      End If
     End If
   End If
 End Sub
@@ -254,8 +338,8 @@ End Sub
 ' is its integer; an explicit non-positive opts out), the config default
 ' fills in, and the answer-room's room cap keeps the answer its share
 ' (ANSWER_ROOM_MIN_CAP 32, ANSWER_RESERVE_MIN 512, a quarter of the cap at
-' most half — M3's wrap-up text will cost some of the room; until then the
-' whole room is thinking's). Sets g_grBudget; 0 ok, -1: not a whole number
+' most half; the wrap-up's 16 ids come out of the thinking's share when it
+' fits — M3). Sets g_grBudget; 0 ok, -1: not a whole number
 ' (the message lands in g_grErrBuf).
 Private Function ChatResolveBudget(reqDoc As JsonDoc, reqId As Integer, maxNew As Long, thinking As Integer) As Integer
   Dim bid As Integer = JsonGet(ByRef reqDoc, reqId, "reasoning_budget_tokens")
@@ -330,6 +414,11 @@ Private Function ChatResolveBudget(reqDoc As JsonDoc, reqId As Integer, maxNew A
     End If
     If reserve > 0 Then
       Dim room As Long = maxNew - reserve
+      ' python's answer_budget: the wrap-up written at the limit comes out
+      ' of the thinking's share, so the answer keeps its whole reserve
+      If ChatWrapUpFits(maxNew) Then
+        room = room - 16
+      End If
       If budget > room Then
         budget = room
         Dim rn As Long = 0
@@ -355,6 +444,27 @@ Public Sub ChatInit()
   If g_inited = 0 Then
     MutexInit(ByRef g_gate)
     g_inited = 1
+    ' the wrap-up fixture (GUARDS.md M2): "\n\nI have thought about this long
+    ' enough; time to give my answer." on Qwen4-35B-A3B-NVFP4 (round-trip
+    ' verified). The ids are pack-bound: the runtime appends the resolved
+    ' TkControlId(THINK_CLOSE) and drops the sentence when the loaded pack
+    ' does not resolve the guard's close id (a bare close then).
+    g_wrapFixIds(0) = 271
+    g_wrapFixIds(1) = 40
+    g_wrapFixIds(2) = 599
+    g_wrapFixIds(3) = 3272
+    g_wrapFixIds(4) = 883
+    g_wrapFixIds(5) = 411
+    g_wrapFixIds(6) = 1248
+    g_wrapFixIds(7) = 3213
+    g_wrapFixIds(8) = 26
+    g_wrapFixIds(9) = 854
+    g_wrapFixIds(10) = 310
+    g_wrapFixIds(11) = 2873
+    g_wrapFixIds(12) = 821
+    g_wrapFixIds(13) = 4087
+    g_wrapFixIds(14) = 13
+    g_wrapFixN = 15
   End If
 End Sub
 
@@ -653,6 +763,35 @@ Private Function ChatTokCb(kind As Integer, data As Pointer, dataLen As Long) As
         PtrWrite(PtrAdd(g_stIds, g_stIdsN * Long(8)), Long, id)
         g_stIdsN = g_stIdsN + 1
         SpinLockRelease(ByRef g_stLock)
+        ' M3: the pass's seg accumulator and the request's token count
+        ' (python's n): every id the engine picks rides both, so a fire's
+        ' continuation carries exactly what this pass generated. The
+        ' callback owns these arrays for the pass's lifetime (the request
+        ' thread reads them only after the pass ended).
+        If g_stPassN >= g_stPassCap Then
+          Dim newPC As Long = g_stPassCap
+          If newPC < 1024 Then
+            newPC = 1024
+          End If
+          newPC = newPC * Long(2)
+          Dim npb As Pointer = Malloc(newPC * Long(8))
+          If IsNull(npb) Then
+            Return 0
+          End If
+          Dim pi2 As Long = 0
+          While pi2 < g_stPassN Do
+            PtrWrite(PtrAdd(npb, pi2 * Long(8)), Long, PtrRead(PtrAdd(g_stPassIds, pi2 * Long(8)), Long))
+            pi2 = pi2 + 1
+          End While
+          If Not IsNull(g_stPassIds) Then
+            Free(g_stPassIds)
+          End If
+          g_stPassIds = npb
+          g_stPassCap = newPC
+        End If
+        PtrWrite(PtrAdd(g_stPassIds, g_stPassN * Long(8)), Long, id)
+        g_stPassN = g_stPassN + 1
+        g_stGenN = g_stGenN + 1
       Else
         ' grow the id buffer (pre-grow: no failure mid-append)
         If g_tokN >= g_tokCap Then
@@ -1980,6 +2119,12 @@ Private Sub ChatStreamFreeBufs()
   If Not IsNull(g_thinkRgs) Then
     Free(g_thinkRgs)
   End If
+  If Not IsNull(g_stPassIds) Then
+    Free(g_stPassIds)
+  End If
+  If Not IsNull(g_stReplyIds) Then
+    Free(g_stReplyIds)
+  End If
   If Not IsNull(g_stIdBuf) Then
     Free(g_stIdBuf)
   End If
@@ -1997,13 +2142,25 @@ Private Sub ChatStreamFreeBufs()
   g_thinkRgs = 0
   g_thinkRgCap = 0
   g_thinkRgN = 0
+  g_stPassIds = 0
+  g_stPassCap = 0
+  g_stPassN = 0
+  g_stReplyIds = 0
+  g_stReplyCap = 0
+  g_stReplyN = 0
   g_stIdBuf = 0
 End Sub
 
 ' Tear the stream down and release the gate (Begin's counterpart). Safe to
-' call after any Begin outcome.
+' call after any Begin outcome. The held prompt (M3) goes back to the
+' engine: a request that never frees leaks one (the engine evicts past its
+' cap).
 Public Sub ChatStreamEnd()
   g_stMode = 0
+  If g_stHandle > 0 Then
+    EngFreePrompt(g_stHandle)
+    g_stHandle = 0
+  End If
   CQ4StreamDestroy()
   ChatStreamFreeBufs()
   MutexUnlock(ByRef g_gate)
@@ -2070,6 +2227,16 @@ Public Function ChatStreamBegin(ByRef a As Arena, reqDoc As JsonDoc, reqId As In
   g_grThought = 0
   g_grBudget = 0
   g_grReason(0) = 0
+  ' --- the M3 wrap state ---
+  g_stHandle = 0
+  g_stGenN = 0
+  g_stPassN = 0
+  g_stReplyN = 0
+  g_stWrapping = 0
+  g_stWrapWasBudget = 0
+  g_stWrapsDone = 0
+  g_stEndedOnFire = 0
+  g_grPassStopped = 0
 
   ' --- 1. normalize ---
   Dim rc As Integer = ReqNormalize(ByRef a, reqDoc, reqId)
@@ -2195,8 +2362,188 @@ End Function
 
 ' The engine run with the pump: the reply callback is the batch one (its
 ' stream branch feeds the ring); the caller's pumpCb ticks every 20 ms.
+' M3: the prompt registers as a held handle and the passes continue on it
+' (PROMPT / GEN #handle+ids — the engine rebuilds the held prompt and takes
+' the ids past it as the reply so far). A fired guard with room wraps
+' (ChatWrapContinue) and the next pass continues the reply instead of the
+' stream ending. Without a handle (registration failed — the engine's log
+' carries the reason): the single-shot GENT path, the guards firing as the
+' M1 circuit close.
 Public Function ChatStreamRun(pumpCb As FuncPtr(arg As Pointer) As Integer, pumpArg As Pointer) As Integer
-  Return EngGenerateExPump(g_stOpts, g_stPrompt, g_stPromptLen, AddressOf(ChatTokCb), pumpCb, pumpArg)
+  Dim n0 As Long = 0
+  Dim h As Long = EngRegisterPrompt(g_stOpts, g_stPrompt, g_stPromptLen, ByRef n0)
+  If h > 0 Then
+    ' the unset max_tokens' clip settles from the engine's count (python's
+    ' PromptText.settle): the room the context leaves after the prompt
+    If g_stOpts.clip = 1 Then
+      Dim roomL As Long = EngReadyCtx() - 8 - n0
+      If roomL < 1 Then
+        h = 0    ' no room at all: the GENT path's own ERR surfaces it
+      Else
+        If roomL < g_stOpts.maxNew Then
+          g_stOpts.maxNew = roomL
+        End If
+      End If
+    End If
+  End If
+  If h <= 0 Then
+    g_stHandle = 0
+    Return EngGenerateExPump(g_stOpts, g_stPrompt, g_stPromptLen, AddressOf(ChatTokCb), pumpCb, pumpArg)
+  End If
+  g_stHandle = h
+  ' the pass loop: each pass generates into the ring; a fire with room
+  ' wraps and the next GEN #handle pass continues from the held prompt
+  ' plus everything written so far (python: prompt = prompt + seg + extra)
+  While True Do
+    Dim io As EngIdOpts
+    io.maxNew = g_stOpts.maxNew - g_stGenN
+    If io.maxNew < 1 Then
+      io.maxNew = 1
+    End If
+    io.samplingWords = g_stOpts.samplingWords
+    io.handle = g_stHandle
+    io.moreIds = g_stReplyIds
+    io.moreN = g_stReplyN
+    io.gprompt = 0
+    Dim rc As Integer = EngGenerateIds(io, AddressOf(ChatTokCb), pumpCb, pumpArg)
+    If rc <> ENG_GEN_DONE Then
+      Return rc
+    End If
+    If g_stWrapping = 0 Then
+      Return rc
+    End If
+    If ChatWrapContinue() <> 0 Then
+      Return rc    ' no room: python's break — the stream ends at "length"
+    End If
+  End While
+End Function
+
+' Append the ids at src[0..n) to the cumulative reply list (the next GEN
+' #handle line's +csv).
+Private Sub ChatReplyAppend(src As Pointer, n As Long)
+  If (n <= 0) Or IsNull(src) Then
+    Return
+  End If
+  If (g_stReplyN + n) > g_stReplyCap Then
+    Dim newRC As Long = g_stReplyCap
+    If newRC < 1024 Then
+      newRC = 1024
+    End If
+    While newRC < (g_stReplyN + n) Do
+      newRC = newRC * Long(2)
+    End While
+    Dim nrb As Pointer = Malloc(newRC * Long(8))
+    If IsNull(nrb) Then
+      Return
+    End If
+    Dim ri As Long = 0
+    While ri < g_stReplyN Do
+      PtrWrite(PtrAdd(nrb, ri * Long(8)), Long, PtrRead(PtrAdd(g_stReplyIds, ri * Long(8)), Long))
+      ri = ri + 1
+    End While
+    If Not IsNull(g_stReplyIds) Then
+      Free(g_stReplyIds)
+    End If
+    g_stReplyIds = nrb
+    g_stReplyCap = newRC
+  End If
+  Dim ai As Long = 0
+  While ai < n Do
+    PtrWrite(PtrAdd(g_stReplyIds, (g_stReplyN + ai) * Long(8)), Long, PtrRead(PtrAdd(src, ai * Long(8)), Long))
+    ai = ai + 1
+  End While
+  g_stReplyN = g_stReplyN + n
+End Sub
+
+' The wrap (M3): python's closing() + the extra feed + prompt += seg +
+' extra. Builds this fire's extra ids — the budget's wrap-up sentence +
+' close when the pack resolves the fixture's guard id and the wrap-up fits
+' (python's wrap_up_fits), else the bare close; the looped fire's is always
+' the bare close — feeds them through the parser (the client sees the wrap
+' as the thinking's tail), rides them plus the pass's seg on the cumulative
+' reply, and returns 0 when the next GEN #handle pass may run. -1: no room
+' for the answer (python's break — the stream ends at "length", the extra
+' ids are not written).
+Private Function ChatWrapContinue() As Integer
+  g_stWrapping = 0
+  Dim wasBudget As Integer = g_stWrapWasBudget
+  g_stWrapWasBudget = 0
+  Dim closeId As Long = Long(TkControlId(TK_SLOT_THINK_CLOSE))
+  Dim extraIds(31) As Long
+  Dim extraN As Integer = 0
+  If wasBudget = 1 Then
+    If (closeId = g_wrapFixGuard) And (g_wrapFixN > 0) Then
+      Dim fi As Integer = 0
+      While fi < g_wrapFixN Do
+        extraIds(extraN) = g_wrapFixIds(fi)
+        extraN = extraN + 1
+        fi = fi + 1
+      End While
+    End If
+  End If
+  ' python: the wrap-up must not cost the answer its room — a cap that
+  ' does not hold it closes the thinking plainly
+  If extraN > 1 Then
+    Dim roomF As Long = g_stOpts.maxNew - g_stGenN - Long(extraN)
+    Dim fitsF As Boolean = ChatWrapUpFits(g_stOpts.maxNew)
+    If (roomF < 1) Or (Not fitsF) Then
+      extraN = 0
+    End If
+  End If
+  extraIds(extraN) = closeId
+  extraN = extraN + 1
+  If (g_stOpts.maxNew - g_stGenN - Long(extraN)) < 1 Then
+    g_stEndedOnFire = 1
+    Return -1
+  End If
+  ' python's log line, once the room check passed (its no-room break
+  ' above logs nothing)
+  If wasBudget = 1 Then
+    Dim lp As Long = 0
+    Dim lc1 As Pointer = "thinking budget reached ("
+    lp = ChatCopy(AddressOf(g_grReason(0)), lp, lc1, Long(StrLen(lc1)))
+    lp = ChatPutNum(AddressOf(g_grReason(0)), lp, g_grThought)
+    Dim lc2 As Pointer = " tokens), wrapping up"
+    lp = ChatCopy(AddressOf(g_grReason(0)), lp, lc2, Long(StrLen(lc2)))
+    g_grReason(lp) = 0
+    ChatLogLine(AddressOf(g_grReason(0)))
+  Else
+    ChatGuardLog(AddressOf(g_stWrapReason(0)))
+  End If
+  ' the extra's text through the parser: the sentence ids through the
+  ' detokenizer, the close as the parser's mark bytes (the M1 shape)
+  Dim fbuf(512) As Byte
+  Dim flen As Integer = 0
+  Dim ei As Integer = 0
+  While ei < (extraN - 1) Do
+    Dim p2 As Integer = flen
+    If TkDetokPush(extraIds(ei), AddressOf(fbuf(0)), ByRef p2, 512) <> 0 Then
+      Break
+    End If
+    flen = p2
+    ei = ei + 1
+  End While
+  If flen > 0 Then
+    If CQ4StreamFeed(AddressOf(fbuf(0)), flen, 0) <> CQ4_OK Then
+      Return -1
+    End If
+  End If
+  Dim mb As Pointer = TkMarkBytes(TK_SLOT_THINK_CLOSE)
+  If Not IsNull(mb) Then
+    If CQ4StreamFeed(mb, 4, 0) <> CQ4_OK Then
+      Return -1
+    End If
+  End If
+  ' python: prompt = prompt + seg + extra; n takes the extra ids; the next
+  ' pass drains normally (the fire's pass is over)
+  ChatReplyAppend(g_stPassIds, g_stPassN)
+  ChatReplyAppend(AddressOf(extraIds(0)), Long(extraN))
+  g_stGenN = g_stGenN + Long(extraN)
+  g_stPassN = 0
+  g_grPassStopped = 0
+  g_stWrapsDone = g_stWrapsDone + 1
+  g_stEndedOnFire = 0
+  Return 0
 End Function
 
 ' --- one pump tick ---
@@ -2361,7 +2708,7 @@ End Function
 ' checks after it, all inside the same id-by-id loop.
 Private Function ChatStreamFeedRanges() As Integer
   Dim i As Integer = 0
-  While (i < g_thinkRgN) And (g_grFired = 0) Do
+  While (i < g_thinkRgN) And (g_grPassStopped = 0) Do
     Dim st As Long = PtrRead(PtrAdd(g_thinkRgs, Long(i) * 3 * Long(8)), Long)
     Dim ln As Integer = Integer(PtrRead(PtrAdd(g_thinkRgs, (Long(i) * 3 + 1) * Long(8)), Long))
     Dim rid As Long = PtrRead(PtrAdd(g_thinkRgs, (Long(i) * 3 + 2) * Long(8)), Long)
@@ -2469,8 +2816,7 @@ Private Function ChatStreamFeedRanges() As Integer
           rp = ChatCopy(AddressOf(g_grReason(0)), rp, rc4, Long(StrLen(rc4)))
         End If
         g_grReason(rp) = 0
-        ChatGuardLog(AddressOf(g_grReason(0)))
-        ChatGuardStop()
+        ChatGuardFire(AddressOf(g_grReason(0)), 0)
         Break
       End If
       ' the budget counter (python's thought): post-feed reasoning tokens —
@@ -2480,15 +2826,9 @@ Private Function ChatStreamFeedRanges() As Integer
           g_grThought = g_grThought + 1
         End If
         If (g_grThought >= g_grBudget) And (CQ4StreamHeld() = 0) And (TkDetokPending() = 0) Then
-          Dim bp As Long = 0
-          Dim bc1 As Pointer = "budget reached ("
-          bp = ChatCopy(AddressOf(g_grReason(0)), bp, bc1, Long(StrLen(bc1)))
-          bp = ChatPutNum(AddressOf(g_grReason(0)), bp, g_grThought)
-          Dim bc2 As Pointer = " tokens)"
-          bp = ChatCopy(AddressOf(g_grReason(0)), bp, bc2, Long(StrLen(bc2)))
-          g_grReason(bp) = 0
-          ChatGuardLog(AddressOf(g_grReason(0)))
-          ChatGuardStop()
+          ' the fire builds its own log line (the wrap shape names the
+          ' wrap-up; the circuit shape the ending)
+          ChatGuardFire(0, 1)
           Break
         End If
       End If
@@ -2501,7 +2841,7 @@ Private Function ChatStreamFeedRanges() As Integer
 End Function
 
 Public Function ChatStreamPump() As Integer
-  If g_grFired = 0 Then
+  If g_grPassStopped = 0 Then
     If ChatStreamDrainRing() <> 0 Then
       Return -1
     End If
@@ -2518,7 +2858,7 @@ End Function
 ' reply finishes "length" on what was streamed (python's no-room wrap).
 Public Function ChatStreamFinal() As Integer
   ' the last tokens may not have been pumped yet: drain the ring first
-  If g_grFired = 0 Then
+  If g_grPassStopped = 0 Then
     If ChatStreamDrainRing() <> 0 Then
       Return -1
     End If
@@ -2580,12 +2920,13 @@ Public Function ChatStreamFinal() As Integer
   ChatStreamSerialize()
 
   ' finish_reason (api/openai.py): tool_calls when calls completed and the
-  ' engine said stop; length on the engine's length; else stop. A fired
-  ' guard reports length: the reply was cut, not completed (python's
-  ' no-room wrap keeps "length" the same way).
+  ' engine said stop; length on the engine's length; else stop. A stream
+  ' that ended on a fire that did not continue (the M1 circuit, or python's
+  ' no-room break) reports length: the reply was cut, not completed. A
+  ' wrapped fire that continued takes the last pass's finish.
   Dim nCalls As Integer = CQ4ParseCallCount()
   Dim finishWord As Pointer = "stop"
-  If g_grFired = 1 Then
+  If g_stEndedOnFire = 1 Then
     finishWord = "length"
   Else
     If Not IsNull(g_doneFinish) Then
@@ -2600,11 +2941,17 @@ Public Function ChatStreamFinal() As Integer
       finish = "length"
     End If
   End If
+  ' M3: a multi-pass request's completion count is every token of every
+  ' pass (python's n); the fallback's single DONE line already carries it
+  Dim genTokens As Long = g_doneGen
+  If g_stHandle > 0 Then
+    genTokens = g_stGenN
+  End If
   Dim fl As Long = 0
-  ChatEvPush(ChatFinishPayload(finish, g_donePromptTokens, g_doneGen, ByRef fl), fl)
+  ChatEvPush(ChatFinishPayload(finish, g_donePromptTokens, genTokens, ByRef fl), fl)
   If g_stIncludeUsage = 1 Then
     Dim ul As Long = 0
-    ChatEvPush(ChatUsageChunkPayload(g_donePromptTokens, g_doneGen, ByRef ul), ul)
+    ChatEvPush(ChatUsageChunkPayload(g_donePromptTokens, genTokens, ByRef ul), ul)
   End If
   Dim dn As Pointer = Malloc(16)
   If IsNull(dn) Then

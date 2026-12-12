@@ -139,26 +139,47 @@ missing is the guard state, the clean-point APIs, the config knobs, and
   A full TkEncode stays parked: nothing in the guard work needs it, and
   the handle protocol removes its only caller.
 
-- **M3 — the wrap continuation (pass loop).** chat.vb/main.vb: the pass
+- **M3 — the wrap continuation (pass loop) — LANDED.** chat.vb: the pass
   loop — pass 1 becomes PROMPT + GEN #handle (instead of GENT: the text
-  prompt tokenizes once at registration, the handle serves every pass);
-  on a fire with room left (max_new - n - len(extra) >= 1, python's
-  check): STOP, drain, capture the pass's seg ids (the ring's ids — the
-  engine's own picks, no re-encode), build the extra ids (looped/asked:
-  the close id alone; budget: the fixture sentence ids + close id), feed
-  the extra TEXT through the parser (the client sees the wrap as the
-  thinking's tail, python's events), then GEN #handle + the cumulative
-  seg+extra ids as the next pass — the engine continues the reply from
-  the held prompt (reply=N default) and the model ANSWERS or CALLS
-  instead of the stream ending. No room: the M1 circuit close (finish
-  "length"). PFREE at the request's end. Multi-pass: the loop repeats
-  (the handle persists; the +ids accumulate like python's prompt + seg
-  + extra). Divergences (accepted, documented): seg may carry up to one
-  pump tick's ids past python's break point (the drain batches; python
-  breaks per token) — they are real engine picks, continuation-safe;
-  the clip/room settle for an unset max_tokens follows the PROMPT
-  answer's n (pass 1 computes the room itself; the engine's PT settle
-  stays as it is).
+  prompt tokenizes once at registration, the handle serves every pass;
+  the unset max_tokens' clip settles from the answer's n — python's
+  PromptText.settle); on a fire with room left (max_new - n - len(extra)
+  >= 1, python's check): STOP, capture the pass's seg ids (the ChatTokCb
+  accumulator — the engine's own picks, no re-encode), build the extra ids
+  (looped: the close id alone; budget: the fixture sentence ids + close id,
+  dropped for the bare close when the pack does not resolve the fixture's
+  guard id 248069 or wrap_up_fits fails), feed the extra TEXT through the
+  parser (the client sees the wrap as the thinking's tail), then GEN
+  #handle + the cumulative seg+extra ids as the next pass — the engine
+  continues the reply from the held prompt (reply=N default) and the model
+  ANSWERS or CALLS instead of the stream ending. No room: python's break —
+  the stream ends "length", nothing written, nothing logged (the GENT
+  fallback — registration failed — keeps the M1 circuit close). PFREE at
+  the request's end (ChatStreamEnd). Multi-pass: the loop repeats (the
+  handle persists; the +ids accumulate like python's prompt + seg + extra;
+  the budget turns off after its wrap — python: budget = None).
+  ChatGuardFire replaces ChatGuardStop: the log line is python's shape and
+  rides where python's does (the wrap logs after the room check, inside
+  ChatWrapContinue; the no-room break is silent); a per-pass gate
+  (g_grPassStopped) lets the continuation pass drain again while
+  g_grFired stays the request-level fact; the finish word follows
+  g_stEndedOnFire (ended on a fire that did not continue: "length"; else
+  the last DONE's), and the completion count is every pass's tokens
+  (python's n). ChatResolveBudget now subtracts the wrap-up's cost when it
+  fits (python's answer_budget). Tests: the breakers wrap and the
+  continuation answers (finish "stop", the GEN-id wire's +csv asserted
+  through the mock's echo), the no-room budget closes at "length", 9/9 +
+  full suite 10/10 three consecutive runs.
+  Divergences (accepted, documented): seg may carry up to one pump tick's
+  ids past python's break point (the drain batches; python breaks per
+  token) — they are real engine picks, continuation-safe; g_stGenN counts
+  the ring ids dropped at the fire too (python excludes unread pipe
+  tokens); stop ids count toward n (python subtracts the trailing one);
+  no stop_soon/WRAP_SOFT_MAX pacing (the budget fires at the clean point
+  instead of capping the pass); an engine restart mid-request loses the
+  held prompt — the request ends on the engine's "the held prompt is
+  gone" ERR (python's batch wrapper re-holds; the solo path re-sends the
+  full prompt instead).
 
 - **M4 — budget, answer room, reopen, phases.**
   - **M4a — budget enforcement LANDED (interim).** chat.vb resolves each

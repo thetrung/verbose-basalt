@@ -1,14 +1,20 @@
-' verbose-basalt thinking-guard test suite (GUARDS.md M1).
+' verbose-basalt thinking-guard test suite (GUARDS.md M1 + M3).
 '
 ' The loop breakers against the mock engine, end to end through the SSE
 ' payloads: a repeated-token run and the code-block cap each STOP the
-' engine mid-decode, drop the unread tokens, write the think-close, and
-' finish the stream "length"; the normal reply is untouched; the guards
+' engine mid-decode and WRAP (M3) — the close is written, the next GEN
+' #handle pass continues the reply from the held prompt; the budget wraps
+' the same way, and with no room for the answer the stream closes at
+' "length" (python's break). The normal reply is untouched; the guards
 ' off means off. The mock scripts its reply ids with the MOCKTOK marker
-' (tests/mock/mock_engine.vb, 64 ids max).
+' (the continuation pass with MOCKTOK2) and echoes the GEN-id wire with
+' MOCK_ECHO_GENT=1 (tests/mock/mock_engine.vb, 64 ids max).
 
 Include "chat.vb"
 Include "../../verbose-lang/tests/harness.vb"
+
+Declare Function setenv(name As Pointer, value As Pointer, overwrite As Integer) As Integer
+Declare Function unsetenv(name As Pointer) As Integer
 
 Private Static g_packPath As Pointer = "/tmp/vb_guards_test.basalt"
 Private Static g_mockPath As Pointer = "tests/mock/mock_engine"
@@ -93,6 +99,8 @@ Private Function TSetup() As Integer
     Return -1
   End If
   ChatInit()
+  ' the mock echoes the GEN-id wire (M3 assertions read it back)
+  setenv("MOCK_ECHO_GENT", "1", 1)
   Dim argv(2) As Pointer
   argv(0) = g_mockPath
   argv(1) = 0
@@ -104,6 +112,7 @@ End Function
 
 Private Sub TEnd()
   EngQuit()
+  unsetenv("MOCK_ECHO_GENT")
 End Sub
 
 ' needle in buf[0..len): offset or -1.
@@ -154,22 +163,24 @@ End Function
 
 ' Write one id as decimal digits at dst[pos].
 Private Function TIdText(dst As Pointer, pos As Integer, v As Long) As Integer
-  If v = 13 Then
-    Return TCopyAt(dst, pos, "13")
+  If v <= 0 Then
+    Return TCopyAt(dst, pos, "0")
   End If
-  If v = 17 Then
-    Return TCopyAt(dst, pos, "17")
-  End If
-  If v = 24 Then
-    Return TCopyAt(dst, pos, "24")
-  End If
-  If v = 25 Then
-    Return TCopyAt(dst, pos, "25")
-  End If
-  If v = 26 Then
-    Return TCopyAt(dst, pos, "26")
-  End If
-  Return TCopyAt(dst, pos, "0")
+  Dim digits(12) As Byte
+  Dim dn As Integer = 0
+  Dim vv As Long = v
+  While vv > 0 Do
+    digits(dn) = Byte(48 + Long(vv Mod 10))
+    dn = dn + 1
+    vv = vv / 10
+  End While
+  Dim k As Integer = dn - 1
+  While k >= 0 Do
+    dst(pos) = digits(k)
+    pos = pos + 1
+    k = k - 1
+  End While
+  Return pos
 End Function
 
 Private Static g_req(600) As Byte
@@ -202,6 +213,60 @@ End Function
 
 Private Function TBuildReq(ids As Pointer, count As Integer) As Pointer
   Return TBuildReqX(ids, count, 0)
+End Function
+
+' The M3 request: the first pass scripts MOCKTOK over ids[0..count), the
+' continuation pass (GEN #handle+ids) scripts MOCKTOK2 over cids[0..ccount).
+Private Function TBuildReqC(ids As Pointer, count As Integer, cids As Pointer, ccount As Integer, extra As Pointer) As Pointer
+  Dim sp As Integer = 0
+  sp = TCopyAt(AddressOf(g_req(0)), sp, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK ")
+  Dim i As Integer = 0
+  While i < count Do
+    If i > 0 Then
+      g_req(sp) = 44
+      sp = sp + 1
+    End If
+    sp = TIdText(AddressOf(g_req(0)), sp, PtrRead(PtrAdd(ids, Long(i) * 8), Long))
+    i = i + 1
+  End While
+  sp = TCopyAt(AddressOf(g_req(0)), sp, " MOCKTOK2 ")
+  Dim ci As Integer = 0
+  While ci < ccount Do
+    If ci > 0 Then
+      g_req(sp) = 44
+      sp = sp + 1
+    End If
+    sp = TIdText(AddressOf(g_req(0)), sp, PtrRead(PtrAdd(cids, Long(ci) * 8), Long))
+    ci = ci + 1
+  End While
+  sp = TCopyAt(AddressOf(g_req(0)), sp, "\"}], \"max_tokens\": 100, \"stream\": true")
+  If Not IsNull(extra) Then
+    sp = TCopyAt(AddressOf(g_req(0)), sp, extra)
+  End If
+  g_req(sp) = 125
+  sp = sp + 1
+  g_req(sp) = 0
+  Return AddressOf(g_req(0))
+End Function
+
+' The max_tokens variant (the no-room test's small cap).
+Private Function TBuildReqM(ids As Pointer, count As Integer, maxTok As Pointer) As Pointer
+  Dim sp As Integer = 0
+  sp = TCopyAt(AddressOf(g_req(0)), sp, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK ")
+  Dim i As Integer = 0
+  While i < count Do
+    If i > 0 Then
+      g_req(sp) = 44
+      sp = sp + 1
+    End If
+    sp = TIdText(AddressOf(g_req(0)), sp, PtrRead(PtrAdd(ids, Long(i) * 8), Long))
+    i = i + 1
+  End While
+  sp = TCopyAt(AddressOf(g_req(0)), sp, "\"}], \"max_tokens\": ")
+  sp = TCopyAt(AddressOf(g_req(0)), sp, maxTok)
+  sp = TCopyAt(AddressOf(g_req(0)), sp, ", \"stream\": true}")
+  g_req(sp) = 0
+  Return AddressOf(g_req(0))
 End Function
 
 ' --- the driven stream: the pump ticks ChatStreamPump (as the HTTP layer's
@@ -296,10 +361,11 @@ Test "guards: the mark bytes and the pending API"
   TEnd()
 End Test
 
-Test "guards: a repeated-token run ends the thinking"
+Test "guards: a repeated-token run wraps and the reply continues"
   Assert TSetup() = 0
   ' 40 "f" tokens, 20 ms apart: without the guard this runs 800 ms; with
-  ' the threshold at 6 the thinking ends at the 6th token
+  ' the threshold at 6 the thinking ends at the 6th token — and M3 wraps:
+  ' the close is written, the continuation pass (MOCKTOK2) answers
   ChatSetThinkingGuard("6", "0")
   ' the marker takes the ids one by one: repeat id 17 forty times
   Dim seq1(64) As Long
@@ -308,27 +374,43 @@ Test "guards: a repeated-token run ends the thinking"
     seq1(ti) = 17
     ti = ti + 1
   End While
+  Dim seq1c(4) As Long
+  seq1c(0) = 20
+  seq1c(1) = 21
   Dim a As Arena = ArenaCreate(4194304)
   Dim sse As Pointer = 0
-  Assert TSRunStreamPump(ByRef a, TBuildReq(AddressOf(seq1(0)), 40), ByRef sse) = 0
+  Assert TSRunStreamPump(ByRef a, TBuildReqC(AddressOf(seq1(0)), 40, AddressOf(seq1c(0)), 2, 0), ByRef sse) = 0
   Dim sl As Long = Long(StrLen(sse))
-  ' the thinking ran and streamed, then the guard cut it: "length", not the
-  ' engine's "stop", and nowhere near the full 40 tokens
+  ' the thinking ran and streamed, then the guard cut it: the continuation
+  ' answered, so the stream finishes on the engine's "stop" — nowhere near
+  ' the full 40 tokens
   Assert TFindStr(sse, sl, "\"reasoning_content\": \"f\"") >= 0
-  Assert TFindStr(sse, sl, "\"finish_reason\": \"length\"") >= 0
+  Assert TFindStr(sse, sl, "\"content\": \"the\"") >= 0
+  Assert TFindStr(sse, sl, "\"finish_reason\": \"stop\"") >= 0
   Assert TFindStr(sse, sl, "data: [DONE]") >= 0
   Assert TFindStr(sse, sl, "\"completion_tokens\": 40") < 0
+  ' the continuation's wire (the mock's last GEN-id line): GEN #handle
+  ' carried this pass's seg ids plus the close id the test pack resolves
+  Dim gm As Pointer = EngInfoGet("genid_more")
+  Assert Not IsNull(gm)
+  Dim gml As Long = 0
+  While gm(gml) <> 0 Do
+    gml = gml + 1
+  End While
+  Assert gml > 2
+  Assert gm(gml - 1) = 54   ' "6": the test pack's think-close id
+  Assert gm(gml - 2) = 44   ' ","
+  Assert TFindStr(gm, gml, "17,17") >= 0
   Free(sse)
   ArenaDestroy(ByRef a)
   TEnd()
 End Test
 
-Test "guards: the code-block cap ends the thinking"
+Test "guards: the code-block cap wraps and the reply continues"
   Assert TSetup() = 0
   ' loop tokens off (0), blocks capped at 2. One block = ``` js NL x*20 NL
   ' ``` = 25 tokens; two complete blocks = 50 tokens and the fire (4
-  ' fences, 4/2 = 2 >= 2); 12 more tokens are scripted so a missing fire
-  ' shows as a full 62-token reply.
+  ' fences, 4/2 = 2 >= 2); the continuation pass (MOCKTOK2) answers
   ChatSetThinkingGuard("0", "2")
   Dim seq2(80) As Long
   Dim bi As Integer = 0
@@ -361,6 +443,8 @@ Test "guards: the code-block cap ends the thinking"
     seq2(25 + k2) = seq2(k2)
     k2 = k2 + 1
   End While
+  ' past the fire: the tokens a missing fire would stream (the original
+  ' M1 test's tail), so the wrap's evidence is the continuation's answer
   seq2(50) = 24
   seq2(51) = 26
   seq2(52) = 13
@@ -369,12 +453,18 @@ Test "guards: the code-block cap ends the thinking"
     seq2(53 + k3) = 25
     k3 = k3 + 1
   End While
+  Dim seq2c(4) As Long
+  seq2c(0) = 20
+  seq2c(1) = 21
   Dim a2 As Arena = ArenaCreate(4194304)
   Dim sse2 As Pointer = 0
-  Assert TSRunStreamPump(ByRef a2, TBuildReq(AddressOf(seq2(0)), 62), ByRef sse2) = 0
+  Assert TSRunStreamPump(ByRef a2, TBuildReqC(AddressOf(seq2(0)), 62, AddressOf(seq2c(0)), 2, 0), ByRef sse2) = 0
   Dim sl2 As Long = Long(StrLen(sse2))
   Assert TFindStr(sse2, sl2, "\"reasoning_content\": \"```") >= 0
-  Assert TFindStr(sse2, sl2, "\"finish_reason\": \"length\"") >= 0
+  ' the fire wrapped and the continuation answered: the stream stops, not
+  ' at the cap and not short of the answer
+  Assert TFindStr(sse2, sl2, "\"content\": \"the\"") >= 0
+  Assert TFindStr(sse2, sl2, "\"finish_reason\": \"stop\"") >= 0
   Assert TFindStr(sse2, sl2, "data: [DONE]") >= 0
   Assert TFindStr(sse2, sl2, "\"completion_tokens\": 62") < 0
   Free(sse2)
@@ -419,10 +509,12 @@ Test "guards: off means off"
   ArenaDestroy(ByRef a4)
   TEnd()
 End Test
-Test "guards: the thinking budget ends the thinking"
+Test "guards: the thinking budget wraps up and the reply continues"
   Assert TSetup() = 0
   ' the config budget at 6: the 6th reasoning token ends it — the breaker
-  ' for a phrase-level spiral the run counter cannot see
+  ' for a phrase-level spiral the run counter cannot see. M3: the wrap
+  ' closes the thinking (the test pack does not resolve the fixture's
+  ' guard id, so the bare close rides) and the continuation answers
   ChatSetThinkingGuard("0", "0")
   ChatSetThinkingBudget("6")
   Dim seqB(64) As Long
@@ -431,12 +523,16 @@ Test "guards: the thinking budget ends the thinking"
     seqB(tiB) = 17
     tiB = tiB + 1
   End While
+  Dim seqBc(4) As Long
+  seqBc(0) = 20
+  seqBc(1) = 21
   Dim aB As Arena = ArenaCreate(4194304)
   Dim sseB As Pointer = 0
-  Assert TSRunStreamPump(ByRef aB, TBuildReq(AddressOf(seqB(0)), 40), ByRef sseB) = 0
+  Assert TSRunStreamPump(ByRef aB, TBuildReqC(AddressOf(seqB(0)), 40, AddressOf(seqBc(0)), 2, 0), ByRef sseB) = 0
   Dim slB As Long = Long(StrLen(sseB))
   Assert TFindStr(sseB, slB, "\"reasoning_content\": \"f\"") >= 0
-  Assert TFindStr(sseB, slB, "\"finish_reason\": \"length\"") >= 0
+  Assert TFindStr(sseB, slB, "\"content\": \"the\"") >= 0
+  Assert TFindStr(sseB, slB, "\"finish_reason\": \"stop\"") >= 0
   Assert TFindStr(sseB, slB, "data: [DONE]") >= 0
   Assert TFindStr(sseB, slB, "\"completion_tokens\": 40") < 0
   Free(sseB)
@@ -444,9 +540,37 @@ Test "guards: the thinking budget ends the thinking"
   TEnd()
 End Test
 
+Test "guards: the budget with no room for the answer closes at length"
+  Assert TSetup() = 0
+  ' the config budget at 6 over a cap of 7: the fire leaves no room for
+  ' the close + the answer (python's break) — the stream ends "length"
+  ' with nothing written
+  ChatSetThinkingGuard("0", "0")
+  ChatSetThinkingBudget("6")
+  Dim seqE(64) As Long
+  Dim tiE As Integer = 0
+  While tiE < 40 Do
+    seqE(tiE) = 17
+    tiE = tiE + 1
+  End While
+  Dim aE As Arena = ArenaCreate(4194304)
+  Dim sseE As Pointer = 0
+  Assert TSRunStreamPump(ByRef aE, TBuildReqM(AddressOf(seqE(0)), 40, "7"), ByRef sseE) = 0
+  Dim slE As Long = Long(StrLen(sseE))
+  Assert TFindStr(sseE, slE, "\"reasoning_content\": \"f\"") >= 0
+  Assert TFindStr(sseE, slE, "\"finish_reason\": \"length\"") >= 0
+  Assert TFindStr(sseE, slE, "data: [DONE]") >= 0
+  ' no answer ever streamed: the only content key is the role chunk's empty one
+  Assert TFindStr(sseE, slE, "\"content\": \"the\"") < 0
+  Free(sseE)
+  ArenaDestroy(ByRef aE)
+  TEnd()
+End Test
+
 Test "guards: the request's budget field wins"
   Assert TSetup() = 0
-  ' config budget 0 (none); the request's thinking.budget_tokens is 5
+  ' config budget 0 (none); the request's thinking.budget_tokens is 5;
+  ' the fire wraps and the continuation (MOCKTOK2) answers
   ChatSetThinkingGuard("0", "0")
   ChatSetThinkingBudget("0")
   Dim seqC(64) As Long
@@ -455,12 +579,17 @@ Test "guards: the request's budget field wins"
     seqC(tiC) = 17
     tiC = tiC + 1
   End While
+  Dim seqCc(4) As Long
+  seqCc(0) = 20
+  seqCc(1) = 21
   Dim aC As Arena = ArenaCreate(4194304)
   Dim sseC As Pointer = 0
-  Assert TSRunStreamPump(ByRef aC, TBuildReqX(AddressOf(seqC(0)), 40, ", \"thinking\": {\"budget_tokens\": 5}"), ByRef sseC) = 0
+  Assert TSRunStreamPump(ByRef aC, TBuildReqC(AddressOf(seqC(0)), 40, AddressOf(seqCc(0)), 2, ", \"thinking\": {\"budget_tokens\": 5}"), ByRef sseC) = 0
   Dim slC As Long = Long(StrLen(sseC))
-  Assert TFindStr(sseC, slC, "\"finish_reason\": \"length\"") >= 0
+  Assert TFindStr(sseC, slC, "\"reasoning_content\": \"f\"") >= 0
+  Assert TFindStr(sseC, slC, "\"finish_reason\": \"stop\"") >= 0
   Assert TFindStr(sseC, slC, "data: [DONE]") >= 0
+  Assert TFindStr(sseC, slC, "\"completion_tokens\": 40") < 0
   Free(sseC)
   ArenaDestroy(ByRef aC)
   TEnd()

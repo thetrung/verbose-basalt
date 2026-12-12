@@ -63,6 +63,13 @@ Private Static g_nextHandle As Long = 100
 Private Static g_moreIds(4096) As Long
 Private Static g_moreN As Integer = 0
 
+' The last GEN-id line's facts (MOCK_ECHO_GENT=1 echoes them as INFO, like
+' the GENT echo): the handle, the pass's max_new, and the +csv ids.
+Private Static g_genIdHandle As Long = 0
+Private Static g_genIdMaxNew As Long = -1
+Private Static g_genIdMoreBuf(32768) As Byte
+Private Static g_genIdMoreLen As Long = 0
+
 ' The max_new above which a GENT answers ERR context_overflow (1000 by
 ' default; MOCK_OVERFLOW_ABOVE raises it for the unset-max_tokens tests,
 ' whose cap is the context room itself).
@@ -572,6 +579,51 @@ Private Function MockStrEq(a As Pointer, b As Pointer) As Boolean
   End While
 End Function
 
+' The GEN-id line's facts as the echo reports them (M3): the handle, the
+' pass's max_new, and the +csv ids as the wire carried them.
+Private Sub MockNoteGenId(maxNewG As Long, handleG As Long)
+  g_genIdHandle = handleG
+  g_genIdMaxNew = maxNewG
+  g_genIdMoreLen = 0
+  Dim mi As Integer = 0
+  While mi < g_moreN Do
+    If mi > 0 Then
+      g_genIdMoreBuf(g_genIdMoreLen) = 44
+      g_genIdMoreLen = g_genIdMoreLen + 1
+    End If
+    g_genIdMoreLen = MockPutNum(AddressOf(g_genIdMoreBuf(0)), g_genIdMoreLen, g_moreIds(mi))
+    mi = mi + 1
+  End While
+  If g_genIdMoreLen < 32767 Then
+    g_genIdMoreBuf(g_genIdMoreLen) = 0
+  End If
+End Sub
+
+Private Sub MockEchoGenId()
+  Dim envE As Pointer = getenv("MOCK_ECHO_GENT")
+  If (IsNull(envE)) Or (envE(0) = 0) Then
+    Return
+  End If
+  If g_genIdHandle <= 0 Then
+    Return
+  End If
+  Dim buf(33024) As Byte
+  Dim pos As Long = 0
+  pos = MockPutStr(AddressOf(buf(0)), pos, "INFO genid_handle=")
+  pos = MockPutNum(AddressOf(buf(0)), pos, g_genIdHandle)
+  buf(pos) = 32
+  pos = pos + 1
+  pos = MockPutStr(AddressOf(buf(0)), pos, "genid_maxnew=")
+  pos = MockPutNum(AddressOf(buf(0)), pos, g_genIdMaxNew)
+  buf(pos) = 32
+  pos = pos + 1
+  pos = MockPutStr(AddressOf(buf(0)), pos, "genid_more=")
+  pos = MockPutStr(AddressOf(buf(0)), pos, AddressOf(g_genIdMoreBuf(0)))
+  buf(pos) = 10
+  pos = pos + 1
+  MockFlush(AddressOf(buf(0)), pos)
+End Sub
+
 ' Echo the parsed GENT facts as INFO lines (MOCK_ECHO_GENT=1): the wire is
 ' then observable from the parent (EngInfoGet), so a test can assert the
 ' exact GENT the serve layer built.
@@ -899,6 +951,9 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
                 End While
               End If
             End While
+            ' record the line's facts for the echo (MOCK_ECHO_GENT)
+            MockNoteGenId(maxNewG, handleG)
+            MockEchoGenId()
             If (handleG < 0) Or (g_heldActive = 0) Or (handleG <> g_heldHandle) Then
               MockOut("ERR the held prompt is gone")
             Else
