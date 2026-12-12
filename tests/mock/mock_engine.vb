@@ -12,11 +12,14 @@
 '              prompt containing "HANGME"  -> go silent 10 s (a working
 '              supervisor's silence watchdog kills us far sooner; if it
 '              does not, we resume and finish cleanly).
-'   GENT line: "GENT <max_new> [k=v ...] <nbytes>" followed by nbytes of raw
-'              prompt. max_new > 1000 answers an ERR context_overflow line;
-'              otherwise "PT 0 <max_new>", "PP <nbytes> <nbytes>", then up to
-'              5 "T <1000+i>" lines (20 ms apart, checking STOP/QUIT on
-'              stdin between tokens via poll-0), then "DONE <count> 0 3".
+'   GENT line: "GENT <max_new> [k=v ...] [clip=1] <nbytes>[ plain=...][ cut=...]"
+'              followed by nbytes of raw prompt. max_new above the overflow
+'              threshold (1000, or MOCK_OVERFLOW_ABOVE) answers an ERR
+'              context_overflow line; otherwise "PT 0 <max_new>",
+'              "PP <nbytes> <nbytes>", then tokens (20 ms apart, checking
+'              STOP/QUIT on stdin between via poll-0), then "DONE <count>
+'              <nbytes> 0 0 stop". A "MOCKTOK i,i,i" marker in the prompt
+'              scripts the reply ids instead of the default 1000+i.
 '   STOP:      ends the active decode early (no reply line of its own).
 '   QUIT:      exits 0.
 '
@@ -36,8 +39,18 @@ Declare Function kill(pid As Integer, sig As Integer) As Integer
 Declare Function getpid() As Integer
 
 ' Last received GENT prompt (static so the scan helper can see it).
-Private Static g_prompt(4096) As Byte
+Private Static g_prompt(65536) As Byte
 Private Static g_promptLen As Long = 0
+
+' Scripted reply ids: a "MOCKTOK i,i,i" marker in the prompt replaces the
+' default 1000+i token stream (the chat tests script their replies).
+Private Static g_scriptIds(64) As Long
+Private Static g_scriptN As Integer = 0
+
+' The max_new above which a GENT answers ERR context_overflow (1000 by
+' default; MOCK_OVERFLOW_ABOVE raises it for the unset-max_tokens tests,
+' whose cap is the context room itself).
+Private Static g_overflowAbove As Long = 1000
 
 ' --- low-level output (all stdout goes through write(1, ...); every line
 ' carries its LF — the parent's reader waits for one) ---
@@ -255,6 +268,57 @@ Private Function MockIsStop(line As Pointer) As Boolean
   Return (line(0) = 83) And (line(1) = 84) And (line(2) = 79) And (line(3) = 80) And (line(4) = 0)
 End Function
 
+' Scan the received prompt for "MOCKTOK i,i,i"; the ids replace the default
+' 1000+i reply stream for this request.
+Private Sub MockScanScript()
+  g_scriptN = 0
+  Dim i As Long = 0
+  Dim needle As Pointer = "MOCKTOK "
+  Dim nlen As Long = 8
+  While (i + nlen) <= g_promptLen Do
+    Dim hit As Boolean = True
+    Dim j As Long = 0
+    While j < nlen Do
+      If g_prompt(i + j) <> needle(j) Then
+        hit = False
+        Break
+      End If
+      j = j + 1
+    End While
+    If hit Then
+      ' parse the comma-separated ids at i+nlen
+      i = i + nlen
+      While (i < g_promptLen) And (g_scriptN < 64) Do
+        ' one id
+        Dim v As Long = -1
+        While (i < g_promptLen) Do
+          Dim c As Integer = Long(g_prompt(i)) And 255
+          If (c < 48) Or (c > 57) Then
+            Break
+          End If
+          If v < 0 Then
+            v = 0
+          End If
+          v = v * 10 + Long(c - 48)
+          i = i + 1
+        End While
+        If v >= 0 Then
+          g_scriptIds(g_scriptN) = v
+          g_scriptN = g_scriptN + 1
+        End If
+        ' a comma continues the list; anything else ends it
+        If (i < g_promptLen) And (g_prompt(i) = 44) Then
+          i = i + 1
+        Else
+          Break
+        End If
+      End While
+      Break
+    End If
+    i = i + 1
+  End While
+End Sub
+
 ' --- GENT line parsing (M2: the full wire) ---
 '
 '   GENT <max_new>[ k=v ...][ clip=1] <nbytes>[ plain=a:b,...][ cut=c,...]
@@ -312,7 +376,8 @@ End Function
 Private Static g_gentMaxNew As Long = -1
 Private Static g_gentNbytes As Long = -1
 Private Static g_gentClip As Integer = 0
-Private Static g_gentOptN As Integer = 0        ' k=v + clip + plain + cut words
+Private Static g_gentOptN As Integer = 0        ' every "=" word (k=v + clip + plain + cut)
+Private Static g_gentSamN As Integer = 0        ' the sampling k=v words alone
 Private Static g_gentPlain As Pointer = 0       ' the raw plain word or 0
 Private Static g_gentCut As Pointer = 0         ' the raw cut word or 0
 Private Static g_gentPlainBuf(256) As Byte
@@ -324,6 +389,7 @@ Private Sub MockParseGent(line As Pointer)
   g_gentNbytes = -1
   g_gentClip = 0
   g_gentOptN = 0
+  g_gentSamN = 0
   g_gentPlain = 0
   g_gentCut = 0
   ' walk space-separated tokens
@@ -345,14 +411,22 @@ Private Sub MockParseGent(line As Pointer)
             g_gentOptN = g_gentOptN + 1
             If MockStrEq(AddressOf(word(0)), "clip=1") Then
               g_gentClip = 1
-            End If
-            If MockStrPrefix(AddressOf(word(0)), "plain=") Then
-              MockCopyWord(AddressOf(g_gentPlainBuf(0)), PtrAdd(line, tokStart), tlen, 256)
-              g_gentPlain = AddressOf(g_gentPlainBuf(0))
-            End If
-            If MockStrPrefix(AddressOf(word(0)), "cut=") Then
-              MockCopyWord(AddressOf(g_gentCutBuf(0)), PtrAdd(line, tokStart), tlen, 256)
-              g_gentCut = AddressOf(g_gentCutBuf(0))
+            Else
+              ' the sampling words: every "=" word that is not clip/plain/cut
+              Dim isSpan As Integer = 0
+              If MockStrPrefix(AddressOf(word(0)), "plain=") Then
+                isSpan = 1
+                MockCopyWord(AddressOf(g_gentPlainBuf(0)), PtrAdd(line, tokStart), tlen, 256)
+                g_gentPlain = AddressOf(g_gentPlainBuf(0))
+              End If
+              If MockStrPrefix(AddressOf(word(0)), "cut=") Then
+                isSpan = 1
+                MockCopyWord(AddressOf(g_gentCutBuf(0)), PtrAdd(line, tokStart), tlen, 256)
+                g_gentCut = AddressOf(g_gentCutBuf(0))
+              End If
+              If isSpan = 0 Then
+                g_gentSamN = g_gentSamN + 1
+              End If
             End If
           Else
             If g_gentNbytes < 0 Then
@@ -421,6 +495,10 @@ Private Sub MockEchoGent()
   pos = pos + 1
   pos = MockPutStr(AddressOf(buf(0)), pos, "gent_opts=")
   pos = MockPutNum(AddressOf(buf(0)), pos, Long(g_gentOptN))
+  buf(pos) = 32
+  pos = pos + 1
+  pos = MockPutStr(AddressOf(buf(0)), pos, "gent_sam=")
+  pos = MockPutNum(AddressOf(buf(0)), pos, Long(g_gentSamN))
   If Not IsNull(g_gentPlain) Then
     buf(pos) = 32
     pos = pos + 1
@@ -473,6 +551,21 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
     MockOut("INFO mock=1 text_prompt=1 engine=mock-0.1")
     MockOut("READY 4096")
   End If
+  ' the overflow threshold, when the test raises it
+  Dim envOa As Pointer = getenv("MOCK_OVERFLOW_ABOVE")
+  If Not IsNull(envOa) Then
+    Dim v As Long = 0
+    Dim has As Integer = 0
+    Dim k As Long = 0
+    While envOa(k) >= 48 And envOa(k) <= 57 Do
+      v = v * 10 + Long(envOa(k) - 48)
+      has = 1
+      k = k + 1
+    End While
+    If has = 1 Then
+      g_overflowAbove = v
+    End If
+  End If
 
   ' --- control loop ---
   Dim line(8192) As Byte
@@ -503,12 +596,13 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
         If nbytes < 0 Then
           nbytes = 0
         End If
-        If nbytes > 4096 Then
-          nbytes = 4096
+        If nbytes > 65536 Then
+          nbytes = 65536
         End If
         MockReadExact(0, AddressOf(g_prompt(0)), nbytes)
         g_promptLen = nbytes
-        If maxNew > 1000 Then
+        MockScanScript()
+        If maxNew > g_overflowAbove Then
           Dim epos As Long = 0
           epos = MockPutStr(AddressOf(out(0)), epos, "ERR context_overflow prompt=8 max_new=")
           epos = MockPutNum(AddressOf(out(0)), epos, maxNew)
@@ -538,14 +632,22 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
           If MockPromptFind("HANGME") Then
             usleep(10000000)
           End If
-          ' Decode: min(max_new, 5) tokens, 20 ms apart, STOP/QUIT
-          ' checked between.
+          ' Decode: min(max_new, 5) tokens by default — or the scripted
+          ' ids when the prompt carried a MOCKTOK list — 20 ms apart,
+          ' STOP/QUIT checked between.
           Dim count As Long = 0
           Dim ti As Long = 0
           Dim stopNow As Integer = 0
           Dim limit As Long = 5
-          If maxNew < limit Then
-            limit = maxNew
+          If g_scriptN > 0 Then
+            limit = Long(g_scriptN)
+            If (maxNew > 0) And (maxNew < limit) Then
+              limit = maxNew
+            End If
+          Else
+            If maxNew < limit Then
+              limit = maxNew
+            End If
           End If
           While (ti < limit) And (stopNow = 0) Do
             If ti > 0 Then
@@ -566,8 +668,12 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
             End If
             If stopNow = 0 Then
               Dim tpos As Long = 0
+              Dim tid As Long = 1000 + ti
+              If g_scriptN > 0 Then
+                tid = g_scriptIds(ti)
+              End If
               tpos = MockPutStr(AddressOf(out(0)), tpos, "T ")
-              tpos = MockPutNum(AddressOf(out(0)), tpos, 1000 + ti)
+              tpos = MockPutNum(AddressOf(out(0)), tpos, tid)
               out(tpos) = 10
               MockFlush(AddressOf(out(0)), tpos + 1)
               count = count + 1

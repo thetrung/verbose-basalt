@@ -1457,6 +1457,20 @@ Public Function CQ4CutCount() As Integer
   Return g_q4CutCount
 End Function
 
+' The span pools themselves (Integer arrays), for a caller that hands them
+' to another module (engine.vb's EngGenOpts reads them through a Pointer).
+Public Function CQ4PlainStartsPtr() As Pointer
+  Return AddressOf(g_q4PlainStart(0))
+End Function
+
+Public Function CQ4PlainEndsPtr() As Pointer
+  Return AddressOf(g_q4PlainEnd(0))
+End Function
+
+Public Function CQ4CutsPtr() As Pointer
+  Return AddressOf(g_q4Cuts(0))
+End Function
+
 Public Function CQ4Cut(i As Integer) As Integer
   If (i < 0) Or (i >= g_q4CutCount) Then
     Return 0
@@ -2279,7 +2293,7 @@ End Sub
 ' =============================================================================
 
 ' The index just past the </function> and </tool_call> that follow the
-' </parameter. at `at`, or -1.
+' </parameter> at `at`, or -1.
 Private Function CQ4PFullCloseEnd(text As Pointer, at As Integer, totalLen As Integer) As Integer
   Dim st As Integer = at + 12
   While st < totalLen Do
@@ -2304,7 +2318,7 @@ Private Function CQ4PFullCloseEnd(text As Pointer, at As Integer, totalLen As In
   Return -1
 End Function
 
-' True when the output after a whole </parameter.</function.</tool_call>
+' True when the output after a whole </parameter></function></tool_call>
 ' reaches another whole close before any <tool_call> opens.
 Private Function CQ4PClosesAgain(text As Pointer, from As Integer, totalLen As Integer) As Integer
   If CQ4PBlank(text, from, totalLen) Then
@@ -2392,7 +2406,7 @@ Private Function CQ4PTagPrefixStarts(text As Pointer, start As Integer, totalLen
   Return True
 End Function
 
-' param_end (final=True): the structural </parameter. close for a value.
+' param_end (final=True): the structural </parameter> close for a value.
 Private Function CQ4PparamEnd(text As Pointer, totalLen As Integer, nameParam As Pointer) As Integer
   Dim at As Integer = CQ4PFind("</parameter>", text, 0, totalLen)
   Dim fallback As Integer = -1
