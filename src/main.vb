@@ -25,10 +25,11 @@
 '   the P1 UI parity work.
 ' - No signal handling yet: SIGTERM kills the process; the engine's stdin
 '   pipe closes with it and the engine exits on EOF. The graceful
-'   drain (EngQuit after the last request) lands with the streaming
-'   emitter milestone.
-' - SSE emits after the final parse (openai_chunks' chunk sequence, batched
-'   timing); the incremental emitter + client cancel is the follow-up.
+'   drain (EngQuit after the last request) is P1.
+' - SSE streams incrementally (M2d): deltas as the parser decides them, a
+'   keep-alive comment every 5 idle seconds, the engine stopped (STOP) when
+'   the client leaves. A completed tool call rides one whole chunk (the
+'   stream_tools=False shape); timings are not emitted (P1).
 ' - /health while the engine is not READY reads 503 "loading" (the startup
 '   registry's shape, without the progress figures).
 
@@ -42,6 +43,13 @@ Declare Function getenv(name As Pointer) As Pointer
 
 Private Static g_serveAlias As Pointer = 0
 Private Static g_serveCreated As Long = 0
+
+' --- the streaming request's pump side (the gate holds one chat request) ---
+Private Static g_pumpFd As Integer = -1
+Private Static g_pumpGone As Integer = 0        ' 1: peer gone, 2: reply unreadable
+Private Static g_pumpBeatMs As Long = 0         ' the keep-alive comment's clock
+Private Static g_pumpScratch As Pointer = 0
+Private Static g_pumpScratchCap As Long = 0
 
 ' =============================================================================
 ' Routes
@@ -157,6 +165,212 @@ Private Function ServeModels(ByRef conn As HttpConn) As Integer
   Return 0
 End Function
 
+' =============================================================================
+' The streaming chat route (M2d): the pump side
+' =============================================================================
+
+' One chunked frame in a single send: "<hexlen>\r\n" + data + "\r\n".
+' 1 written, 0 the peer is gone (or the buffer gave out).
+Private Function ServeChunkRaw(fd As Integer, data As Pointer, dataLen As Long) As Integer
+  Dim need As Long = 24 + dataLen + 2
+  If need > g_pumpScratchCap Then
+    Dim newCap As Long = g_pumpScratchCap
+    If newCap < 4096 Then
+      newCap = 4096
+    End If
+    While newCap < need Do
+      newCap = newCap * Long(2)
+    End While
+    Dim nb As Pointer = Malloc(newCap)
+    If IsNull(nb) Then
+      Return 0
+    End If
+    If Not IsNull(g_pumpScratch) Then
+      Free(g_pumpScratch)
+    End If
+    g_pumpScratch = nb
+    g_pumpScratchCap = newCap
+  End If
+  Dim s As Pointer = g_pumpScratch
+  ' the length in hex (lowercase; chunk sizes are case-insensitive)
+  Dim pos As Long = 0
+  If dataLen <= 0 Then
+    s(pos) = 48
+    pos = pos + 1
+  Else
+    Dim rev(24) As Byte
+    Dim count As Integer = 0
+    Dim w As Long = dataLen
+    While w > 0 Do
+      Dim d As Integer = Integer(w Mod 16)
+      If d < 10 Then
+        rev(count) = Byte(48 + d)
+      Else
+        rev(count) = Byte(87 + d)
+      End If
+      count = count + 1
+      w = w / 16
+    End While
+    Dim i As Integer = 0
+    While i < count Do
+      s(pos + Long(i)) = rev(count - 1 - i)
+      i = i + 1
+    End While
+    pos = pos + Long(count)
+  End If
+  s(pos) = 13
+  s(pos + 1) = 10
+  pos = pos + 2
+  Dim k As Long = 0
+  While k < dataLen Do
+    s(pos + k) = data(k)
+    k = k + 1
+  End While
+  pos = pos + dataLen
+  s(pos) = 13
+  s(pos + 1) = 10
+  pos = pos + 2
+  If SockSendAll(fd, s, pos) Then
+    Return 1
+  End If
+  Return 0
+End Function
+
+' Is the client gone? POLLHUP/ERR/NVAL, or POLLIN with the socket at EOF
+' (a peek that reads 0). Pending client data is not a goodbye; EAGAIN is
+' not either.
+Private Function ServePeerGone(fd As Integer) As Integer
+  Dim pf(8) As Byte
+  pf(0) = Byte(fd And 255)
+  pf(1) = Byte((fd Shr 8) And 255)
+  pf(2) = Byte((fd Shr 16) And 255)
+  pf(3) = Byte((fd Shr 24) And 255)
+  pf(4) = 1  ' POLLIN
+  pf(5) = 0
+  pf(6) = 0
+  pf(7) = 0
+  Dim r As Integer = poll(AddressOf(pf(0)), 1, 0)
+  If r <= 0 Then
+    Return 0
+  End If
+  Dim rev As Integer = PtrRead(PtrAdd(AddressOf(pf(0)), 6), Integer)
+  If (rev And 8) <> 0 Then
+    Return 1  ' POLLERR
+  End If
+  If (rev And 16) <> 0 Then
+    Return 1  ' POLLHUP
+  End If
+  If (rev And 32) <> 0 Then
+    Return 1  ' POLLNVAL
+  End If
+  If (rev And 1) <> 0 Then
+    Dim b(4) As Byte
+    Dim n As Long = recv(fd, AddressOf(b(0)), 1, 66)  ' MSG_PEEK|MSG_DONTWAIT
+    If n = 0 Then
+      Return 1
+    End If
+  End If
+  Return 0
+End Function
+
+' The pump tick (EngGenerateExPump's callback, on the waiting thread): the
+' peer check, the stop on goodbye, the drain-feed-serialize, the writes as
+' chunk frames, and the keep-alive comment when idle.
+Private Function ServePumpCb(arg As Pointer) As Integer
+  If g_pumpGone <> 0 Then
+    Return 0
+  End If
+  If ServePeerGone(g_pumpFd) = 1 Then
+    g_pumpGone = 1
+    EngStopRequest()
+    Return 0
+  End If
+  Dim n As Integer = ChatStreamPump()
+  If n < 0 Then
+    g_pumpGone = 2
+    EngStopRequest()
+    Return 0
+  End If
+  Dim i As Integer = 0
+  While (i < n) And (g_pumpGone = 0) Do
+    Dim dp As Pointer = 0
+    Dim dl As Long = 0
+    ChatStreamEvent(i, ByRef dp, ByRef dl)
+    If (Not IsNull(dp)) And (dl > 0) Then
+      If ServeChunkRaw(g_pumpFd, dp, dl) = 0 Then
+        g_pumpGone = 1
+        EngStopRequest()
+      End If
+    End If
+    i = i + 1
+  End While
+  ChatStreamDrain()
+  If g_pumpGone = 0 Then
+    Dim nowMs As Long = SockNowMs()
+    If (nowMs - g_pumpBeatMs) > 5000 Then
+      g_pumpBeatMs = nowMs
+      ServeChunkRaw(g_pumpFd, ": keep-alive\n\n", 14)
+    End If
+  End If
+  Return 0
+End Function
+
+' The queued payloads out through the connection's own framing (before the
+' pump starts and after it ends — the handler thread holds the conn).
+Private Sub ServeWriteEvents(ByRef conn As HttpConn)
+  Dim n As Integer = ChatStreamEventCount()
+  Dim i As Integer = 0
+  While i < n Do
+    Dim dp As Pointer = 0
+    Dim dl As Long = 0
+    ChatStreamEvent(i, ByRef dp, ByRef dl)
+    If (Not IsNull(dp)) And (dl > 0) Then
+      HttpRespBody(ByRef conn, dp, dl)
+    End If
+    i = i + 1
+  End While
+  If n > 0 Then
+    HttpConnPush(ByRef conn)
+  End If
+  ChatStreamDrain()
+End Sub
+
+' The streaming route's body: prepare, open the stream, run the engine with
+' the pump, finish. Errors before the stream opens are JSON; after it, the
+' stream simply ends (Python's does too when the engine dies mid-reply).
+Private Function ServeChatStream(ByRef conn As HttpConn, ByRef a As Arena, doc As JsonDoc) As Integer
+  Dim outS As ChatOut
+  Dim rc As Integer = ChatStreamBegin(ByRef a, doc, doc.root, ByRef outS)
+  If rc <> 0 Then
+    ServeJson(ByRef conn, outS.status, outS.body)
+    Return 0
+  End If
+  If (Not EngIsReady()) Or EngIsBusy() Then
+    ChatStreamEnd()
+    ServeJson(ByRef conn, 503, "{\"error\": {\"type\": \"server_error\", \"message\": \"the engine is unavailable; this request was not sent\"}}")
+    Return 0
+  End If
+  conn.Status = 200
+  HttpRespHeader(ByRef conn, "Content-Type", "text/event-stream")
+  HttpRespHeader(ByRef conn, "Cache-Control", "no-cache")
+  HttpRespHeader(ByRef conn, "X-Accel-Buffering", "no")
+  HttpRespStream(ByRef conn)
+  g_pumpFd = conn.Fd
+  g_pumpGone = 0
+  g_pumpBeatMs = SockNowMs()
+  ServeWriteEvents(ByRef conn)
+  Dim genRc As Integer = ChatStreamRun(AddressOf(ServePumpCb), 0)
+  If genRc = ENG_GEN_DONE Then
+    If ChatStreamFinal() >= 0 Then
+      ServeWriteEvents(ByRef conn)
+    End If
+  End If
+  ChatStreamDrain()
+  HttpRespFinish(ByRef conn)
+  ChatStreamEnd()
+  Return 0
+End Function
+
 ' POST /v1/chat/completions — the body through the pipeline, the answer out.
 Private Function ServeChat(ByRef conn As HttpConn, req As HttpRequest) As Integer
   Dim a As Arena = ArenaCreate(8388608)
@@ -178,6 +392,11 @@ Private Function ServeChat(ByRef conn As HttpConn, req As HttpRequest) As Intege
   If Not doc.ok Then
     ArenaDestroy(ByRef a)
     ServeJson(ByRef conn, 400, "{\"error\": {\"type\": \"invalid_request_error\", \"message\": \"the request body is not valid JSON\"}}")
+    Return 0
+  End If
+  If ReqWantsStream(doc, doc.root) = 1 Then
+    ServeChatStream(ByRef conn, ByRef a, doc)
+    ArenaDestroy(ByRef a)
     Return 0
   End If
   Dim out As ChatOut

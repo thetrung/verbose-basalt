@@ -77,6 +77,36 @@ Private Static g_donePromptTokens As Long = 0
 Private Static g_doneFinish As Pointer = 0    ' Malloc'd, NUL-terminated
 Private Static g_errText As Pointer = 0       ' Malloc'd, NUL-terminated (after "ERR ")
 
+' --- the streaming request's state (M2d; the gate serializes a request, the
+' SpinLock the id ring: the reader thread appends, the pump thread drains) ---
+Private Static g_stMode As Integer = 0         ' 1: ChatTokCb feeds the ring
+Private Static g_stArena As Arena              ' the request arena (a copy)
+Private Static g_stLock As SpinLock            ' guards the id ring
+Private Static g_stIds As Pointer = 0          ' Long[] (append: reader; drain: pump)
+Private Static g_stIdsCap As Long = 0
+Private Static g_stIdsN As Long = 0            ' ids appended
+Private Static g_stIdsHead As Long = 0         ' ids drained
+Private Static g_stTextBuf As Pointer = 0      ' the detok output accumulator
+Private Static g_stTextLen As Long = 0
+Private Static g_stTextCap As Long = 0
+Private Static g_stFeedBuf As Pointer = 0      ' this tick's detok bytes
+Private Static g_stFeedLen As Long = 0
+Private Static g_stFeedCap As Long = 0
+Private Static g_stEvN As Long = 0             ' the queued SSE payloads
+Private Static g_stEvCap As Long = 0
+Private Static g_stEvPtr As Pointer = 0        ' Pointer[] (Malloc'd payloads)
+Private Static g_stEvLen As Pointer = 0        ' Long[]
+Private Static g_stScratch As Pointer = 0
+Private Static g_stScratchCap As Long = 0
+Private Static g_stIdBuf As Pointer = 0        ' "chatcmpl-<24hex>" NUL-terminated
+Private Static g_stCreated As Long = 0
+Private Static g_stCallSeq As Integer = 0      ' the tool_calls index counter
+Private Static g_stIncludeUsage As Integer = 0
+Private Static g_stMark As Long = 0            ' the parser arena's rewind mark
+Private Static g_stOpts As EngGenOpts
+Private Static g_stPrompt As Pointer = 0
+Private Static g_stPromptLen As Long = 0
+
 ' Start the request gate. Call once at startup, before any request thread.
 Public Sub ChatInit()
   If g_inited = 0 Then
@@ -352,32 +382,62 @@ Private Function ChatTokCb(kind As Integer, data As Pointer, dataLen As Long) As
     Dim pos As Long = 2
     Dim id As Long = ChatNumAt(data, ByRef pos)
     If id >= 0 Then
-      ' grow the id buffer (pre-grow: no failure mid-append)
-      If g_tokN >= g_tokCap Then
-        Dim newCap As Long = g_tokCap
-        If newCap < 1024 Then
-          newCap = 1024
-        End If
-        newCap = newCap * Long(2)
-        Dim nb As Pointer = Malloc(newCap * Long(8))
-        If IsNull(nb) Then
-          Return 0
-        End If
-        If g_tokN > 0 Then
+      If g_stMode = 1 Then
+        ' a streaming request: the id rides a ring the pump thread drains
+        SpinLockAcquire(ByRef g_stLock)
+        If g_stIdsN >= g_stIdsCap Then
+          Dim newCap As Long = g_stIdsCap
+          If newCap < 1024 Then
+            newCap = 1024
+          End If
+          newCap = newCap * Long(2)
+          Dim nb As Pointer = Malloc(newCap * Long(8))
+          If IsNull(nb) Then
+            SpinLockRelease(ByRef g_stLock)
+            Return 0
+          End If
           Dim gi As Long = 0
-          While gi < g_tokN Do
-            PtrWrite(PtrAdd(nb, gi * Long(8)), Long, PtrRead(PtrAdd(g_tokIds, gi * Long(8)), Long))
+          While gi < g_stIdsN Do
+            PtrWrite(PtrAdd(nb, gi * Long(8)), Long, PtrRead(PtrAdd(g_stIds, gi * Long(8)), Long))
             gi = gi + 1
           End While
+          If Not IsNull(g_stIds) Then
+            Free(g_stIds)
+          End If
+          g_stIds = nb
+          g_stIdsCap = newCap
         End If
-        If Not IsNull(g_tokIds) Then
-          Free(g_tokIds)
+        PtrWrite(PtrAdd(g_stIds, g_stIdsN * Long(8)), Long, id)
+        g_stIdsN = g_stIdsN + 1
+        SpinLockRelease(ByRef g_stLock)
+      Else
+        ' grow the id buffer (pre-grow: no failure mid-append)
+        If g_tokN >= g_tokCap Then
+          Dim newCap2 As Long = g_tokCap
+          If newCap2 < 1024 Then
+            newCap2 = 1024
+          End If
+          newCap2 = newCap2 * Long(2)
+          Dim nb2 As Pointer = Malloc(newCap2 * Long(8))
+          If IsNull(nb2) Then
+            Return 0
+          End If
+          If g_tokN > 0 Then
+            Dim gi2 As Long = 0
+            While gi2 < g_tokN Do
+              PtrWrite(PtrAdd(nb2, gi2 * Long(8)), Long, PtrRead(PtrAdd(g_tokIds, gi2 * Long(8)), Long))
+              gi2 = gi2 + 1
+            End While
+          End If
+          If Not IsNull(g_tokIds) Then
+            Free(g_tokIds)
+          End If
+          g_tokIds = nb2
+          g_tokCap = newCap2
         End If
-        g_tokIds = nb
-        g_tokCap = newCap
+        PtrWrite(PtrAdd(g_tokIds, g_tokN * Long(8)), Long, id)
+        g_tokN = g_tokN + 1
       End If
-      PtrWrite(PtrAdd(g_tokIds, g_tokN * Long(8)), Long, id)
-      g_tokN = g_tokN + 1
     End If
   Else
     If kind = ENG_EV_DONE Then
@@ -1095,6 +1155,7 @@ Private Sub ChatBuildSse(ByRef a As Arena, ByRef out As ChatOut, norm As ReqNorm
   End If
 
   ' 1. the opening chunk: the assistant role, an empty content
+  JwPutStr(ByRef w, "data: ")
   ChatChunkStart(ByRef w, idBuf, created)
   JwPutStr(ByRef w, "{\"role\": \"assistant\", \"content\": \"\"}")
   JwPutStr(ByRef w, ", \"finish_reason\": null}]}")
@@ -1204,3 +1265,850 @@ Private Sub ChatBuildSse(ByRef a As Arena, ByRef out As ChatOut, norm As ReqNorm
   out.body = JwFinish(ByRef w)
   out.bodyLen = Long(StrLen(out.body))
 End Sub
+
+' =============================================================================
+' M2d: the incremental streaming driver
+' =============================================================================
+'
+' The SSE stream written as the reply arrives: the engine's T ids ride a ring
+' the reader thread fills and the pump drains; each drain detokenizes
+' (TkDetokPush — marks for the controls, held split characters), feeds the
+' incremental parser (CQ4StreamFeed), and serializes the events into whole
+' SSE payloads ("data: <chunk>\n\n") the HTTP layer frames as chunks. The
+' payloads are the openai_chunks shapes: the role chunk first (queued by
+' ChatStreamBegin), one delta chunk per reasoning/content event, one chunk
+' per completed call (whole — the stream_tools=False shape), the finish
+' chunk with the usage, the usage-only chunk when the stream asked for it,
+' and [DONE].
+'
+' The gate (g_gate) serializes the request: ChatStreamBegin locks it and
+' ChatStreamEnd unlocks; no other chat request runs between. The pump
+' callback runs on the waiting thread (EngGenerateExPump's tick); the reply
+' callback on the engine reader thread — the ring's SpinLock is the only
+' shared state.
+
+
+Public Function ChatStreamEventCount() As Integer
+  Return Integer(g_stEvN)
+End Function
+
+Public Sub ChatStreamEvent(i As Integer, ByRef data As Pointer, ByRef dataLen As Long)
+  data = 0
+  dataLen = 0
+  If (i < 0) Or (Long(i) >= g_stEvN) Then
+    Return
+  End If
+  data = PtrRead(PtrAdd(g_stEvPtr, Long(i) * Long(SizeOf(Pointer))), Pointer)
+  dataLen = PtrRead(PtrAdd(g_stEvLen, Long(i) * Long(SizeOf(Long))), Long)
+End Sub
+
+' --- small payload helpers ---
+
+Private Function ChatScratch(need As Long) As Pointer
+  If need <= g_stScratchCap Then
+    Return g_stScratch
+  End If
+  Dim newCap As Long = g_stScratchCap
+  If newCap < 4096 Then
+    newCap = 4096
+  End If
+  While newCap < need Do
+    newCap = newCap * Long(2)
+  End While
+  Dim nb As Pointer = Malloc(newCap)
+  If IsNull(nb) Then
+    Return 0
+  End If
+  Dim i As Long = 0
+  While i < g_stScratchCap Do
+    nb(i) = g_stScratch(i)
+    i = i + 1
+  End While
+  If Not IsNull(g_stScratch) Then
+    Free(g_stScratch)
+  End If
+  g_stScratch = nb
+  g_stScratchCap = newCap
+  Return nb
+End Function
+
+Private Function ChatPutStr(dst As Pointer, pos As Long, s As Pointer) As Long
+  Dim i As Long = 0
+  While s(i) <> 0 Do
+    dst(pos + i) = s(i)
+    i = i + 1
+  End While
+  Return pos + i
+End Function
+
+Private Function ChatCopy(dst As Pointer, pos As Long, src As Pointer, n As Long) As Long
+  Dim i As Long = 0
+  While i < n Do
+    dst(pos + i) = src(i)
+    i = i + 1
+  End While
+  Return pos + n
+End Function
+
+Private Function ChatPutNum(dst As Pointer, pos As Long, v As Long) As Long
+  If v <= 0 Then
+    dst(pos) = 48
+    Return pos + 1
+  End If
+  Dim rev(24) As Byte
+  Dim count As Integer = 0
+  Dim w As Long = v
+  While w > 0 Do
+    rev(count) = Byte(48 + Integer(w Mod 10))
+    count = count + 1
+    w = w / 10
+  End While
+  Dim i As Integer = 0
+  While i < count Do
+    dst(pos + Long(i)) = rev(count - 1 - i)
+    i = i + 1
+  End While
+  Return pos + Long(count)
+End Function
+
+' The JSON string-body escape of src into dst at pos (JwPutEscapedBytes'
+' mapping minus the quotes: the server's json.dumps(ensure_ascii=False)).
+Private Function ChatEscPos(dst As Pointer, pos As Long, src As Pointer, n As Integer) As Long
+  Dim i As Integer = 0
+  While i < n Do
+    Dim c As Integer = Long(src(i)) And 255
+    Dim esc As Integer = 0
+    Dim e1 As Integer = 0
+    If (c = 34) Or (c = 92) Or (c = 8) Or (c = 12) Or (c = 10) Or (c = 13) Or (c = 9) Then
+      esc = 1
+      If c = 34 Then
+        e1 = 34
+      End If
+      If c = 92 Then
+        e1 = 92
+      End If
+      If c = 8 Then
+        e1 = 98
+      End If
+      If c = 12 Then
+        e1 = 102
+      End If
+      If c = 10 Then
+        e1 = 110
+      End If
+      If c = 13 Then
+        e1 = 114
+      End If
+      If c = 9 Then
+        e1 = 116
+      End If
+    End If
+    If esc = 1 Then
+      dst(pos) = 92
+      dst(pos + 1) = Byte(e1)
+      pos = pos + 2
+    Else
+      If c < 32 Then
+        dst(pos) = 92
+        dst(pos + 1) = 117
+        dst(pos + 2) = 48
+        dst(pos + 3) = 48
+        dst(pos + 4) = Byte(JsonHexChar(c Shr 4))
+        dst(pos + 5) = Byte(JsonHexChar(c))
+        pos = pos + 6
+      Else
+        dst(pos) = src(i)
+        pos = pos + 1
+      End If
+    End If
+    i = i + 1
+  End While
+  Return pos
+End Function
+
+' --- payload builders (Malloc'd, the caller drains and frees them) ---
+
+' One delta chunk's whole SSE payload: "data: <envelope>\n\n".
+Private Function ChatDeltaPayload(delta As Pointer, ByRef outLen As Long) As Pointer
+  Dim dl As Long = Long(StrLen(delta))
+  Dim need As Long = 128 + Long(StrLen(g_stIdBuf)) + dl + 512
+  Dim s As Pointer = ChatScratch(need)
+  If IsNull(s) Then
+    outLen = 0
+    Return 0
+  End If
+  Dim pos As Long = 0
+  pos = ChatPutStr(s, pos, "data: {\"id\": \"")
+  pos = ChatCopy(s, pos, g_stIdBuf, 33)
+  pos = ChatPutStr(s, pos, "\", \"object\": \"chat.completion.chunk\", \"created\": ")
+  pos = ChatPutNum(s, pos, g_stCreated)
+  pos = ChatPutStr(s, pos, ", \"model\": \"")
+  pos = ChatCopy(s, pos, g_model, Long(StrLen(g_model)))
+  pos = ChatPutStr(s, pos, "\", \"choices\": [{\"index\": 0, \"delta\": ")
+  pos = ChatCopy(s, pos, delta, dl)
+  pos = ChatPutStr(s, pos, ", \"finish_reason\": null}]}\n\n")
+  Dim p As Pointer = Malloc(pos + 1)
+  If IsNull(p) Then
+    outLen = 0
+    Return 0
+  End If
+  Dim i As Long = 0
+  While i < pos Do
+    p(i) = s(i)
+    i = i + 1
+  End While
+  p(pos) = 0
+  outLen = pos
+  Return p
+End Function
+
+Private Function ChatReasonDelta(text As Pointer, textLen As Integer, ByRef outLen As Long) As Pointer
+  Dim dlen As Integer = JsonEscapedByteLen(text, textLen) + 32
+  Dim d As Pointer = Malloc(Long(dlen) + 1)
+  If IsNull(d) Then
+    outLen = 0
+    Return 0
+  End If
+  Dim pos As Long = 0
+  pos = ChatPutStr(d, pos, "{\"reasoning_content\": \"")
+  pos = ChatEscPos(d, pos, text, textLen)
+  pos = ChatPutStr(d, pos, "\"}")
+  d(pos) = 0
+  Dim p As Pointer = ChatDeltaPayload(d, ByRef outLen)
+  Free(d)
+  Return p
+End Function
+
+Private Function ChatContentDelta(text As Pointer, textLen As Integer, ByRef outLen As Long) As Pointer
+  Dim dlen As Integer = JsonEscapedByteLen(text, textLen) + 16
+  Dim d As Pointer = Malloc(Long(dlen) + 1)
+  If IsNull(d) Then
+    outLen = 0
+    Return 0
+  End If
+  Dim pos As Long = 0
+  pos = ChatPutStr(d, pos, "{\"content\": \"")
+  pos = ChatEscPos(d, pos, text, textLen)
+  pos = ChatPutStr(d, pos, "\"}")
+  d(pos) = 0
+  Dim p As Pointer = ChatDeltaPayload(d, ByRef outLen)
+  Free(d)
+  Return p
+End Function
+
+' The completed call's delta: the whole call in one chunk (the
+' stream_tools=False shape — the joined arguments match the server's).
+Private Function ChatToolDelta(ci As Integer, ByRef outLen As Long) As Pointer
+  Dim name As Pointer = CQ4ParseCallName(ci)
+  If IsNull(name) Then
+    name = ""
+  End If
+  Dim argsJson As Pointer = ChatArgsJson(ByRef g_stArena, ci)
+  If IsNull(argsJson) Then
+    argsJson = "{}"
+  End If
+  Dim callId As Pointer = ChatRandHex(ByRef g_stArena, 24)
+  If IsNull(callId) Then
+    callId = ""
+  End If
+  Dim dlen As Integer = Integer(JsonEscapedByteLen(name, StrLen(name)) + 256 + StrLen(argsJson) + StrLen(callId))
+  Dim d As Pointer = Malloc(Long(dlen) + 1)
+  If IsNull(d) Then
+    outLen = 0
+    Return 0
+  End If
+  Dim pos As Long = 0
+  pos = ChatPutStr(d, pos, "{\"tool_calls\": [{\"index\": ")
+  pos = ChatPutNum(d, pos, Long(g_stCallSeq))
+  pos = ChatPutStr(d, pos, ", \"id\": \"call_")
+  pos = ChatCopy(d, pos, callId, 24)
+  pos = ChatPutStr(d, pos, "\", \"type\": \"function\", \"function\": {\"name\": \"")
+  pos = ChatEscPos(d, pos, name, StrLen(name))
+  pos = ChatPutStr(d, pos, "\", \"arguments\": ")
+  pos = ChatCopy(d, pos, argsJson, Long(StrLen(argsJson)))
+  pos = ChatPutStr(d, pos, "}}]}")
+  d(pos) = 0
+  Dim p As Pointer = ChatDeltaPayload(d, ByRef outLen)
+  Free(d)
+  Return p
+End Function
+
+' The finish chunk: the empty delta, the reason, the usage.
+Private Function ChatFinishPayload(finishWord As Pointer, promptTokens As Long, completionTokens As Long, ByRef outLen As Long) As Pointer
+  Dim need As Long = 256 + StrLen(finishWord)
+  Dim usageJson As Pointer = 0
+  If g_stIncludeUsage <> 1 Then
+    usageJson = ChatUsageJson(ByRef g_stArena, promptTokens, completionTokens)
+    If IsNull(usageJson) Then
+      usageJson = "{}"
+    End If
+    need = need + Long(StrLen(usageJson))
+  End If
+  Dim s As Pointer = ChatScratch(need)
+  If IsNull(s) Then
+    outLen = 0
+    Return 0
+  End If
+  Dim pos As Long = 0
+  pos = ChatPutStr(s, pos, "data: {\"id\": \"")
+  pos = ChatCopy(s, pos, g_stIdBuf, 33)
+  pos = ChatPutStr(s, pos, "\", \"object\": \"chat.completion.chunk\", \"created\": ")
+  pos = ChatPutNum(s, pos, g_stCreated)
+  pos = ChatPutStr(s, pos, ", \"model\": \"")
+  pos = ChatCopy(s, pos, g_model, Long(StrLen(g_model)))
+  pos = ChatPutStr(s, pos, "\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"")
+  pos = ChatEscPos(s, pos, finishWord, StrLen(finishWord))
+  pos = ChatPutStr(s, pos, "\"")
+  If g_stIncludeUsage = 1 Then
+    pos = ChatPutStr(s, pos, ", \"usage\": null")
+  Else
+    pos = ChatPutStr(s, pos, ", \"usage\": ")
+    pos = ChatCopy(s, pos, usageJson, Long(StrLen(usageJson)))
+  End If
+  pos = ChatPutStr(s, pos, "}]}\n\n")
+  Dim p As Pointer = Malloc(pos + 1)
+  If IsNull(p) Then
+    outLen = 0
+    Return 0
+  End If
+  Dim i As Long = 0
+  While i < pos Do
+    p(i) = s(i)
+    i = i + 1
+  End While
+  p(pos) = 0
+  outLen = pos
+  Return p
+End Function
+
+' The usage-only chunk (include_usage): the counts in a chunk of their own.
+Private Function ChatUsageChunkPayload(promptTokens As Long, completionTokens As Long, ByRef outLen As Long) As Pointer
+  Dim usageJson As Pointer = ChatUsageJson(ByRef g_stArena, promptTokens, completionTokens)
+  If IsNull(usageJson) Then
+    usageJson = "{}"
+  End If
+  Dim need As Long = 128 + Long(StrLen(g_stIdBuf)) + Long(StrLen(usageJson))
+  Dim s As Pointer = ChatScratch(need)
+  If IsNull(s) Then
+    outLen = 0
+    Return 0
+  End If
+  Dim pos As Long = 0
+  pos = ChatPutStr(s, pos, "data: {\"id\": \"")
+  pos = ChatCopy(s, pos, g_stIdBuf, 33)
+  pos = ChatPutStr(s, pos, "\", \"object\": \"chat.completion.chunk\", \"created\": ")
+  pos = ChatPutNum(s, pos, g_stCreated)
+  pos = ChatPutStr(s, pos, ", \"model\": \"")
+  pos = ChatCopy(s, pos, g_model, Long(StrLen(g_model)))
+  pos = ChatPutStr(s, pos, "\", \"choices\": [], \"usage\": ")
+  pos = ChatCopy(s, pos, usageJson, Long(StrLen(usageJson)))
+  pos = ChatPutStr(s, pos, "}\n\n")
+  Dim p As Pointer = Malloc(pos + 1)
+  If IsNull(p) Then
+    outLen = 0
+    Return 0
+  End If
+  Dim i As Long = 0
+  While i < pos Do
+    p(i) = s(i)
+    i = i + 1
+  End While
+  p(pos) = 0
+  outLen = pos
+  Return p
+End Function
+
+Private Sub ChatEvPush(p As Pointer, n As Long)
+  If IsNull(p) Then
+    Return
+  End If
+
+  If g_stEvN >= g_stEvCap Then
+    Dim newCap As Long = g_stEvCap
+    If newCap < 64 Then
+      newCap = 64
+    End If
+    While newCap < (g_stEvN + 1) Do
+      newCap = newCap * Long(2)
+    End While
+    Dim np As Pointer = Malloc(newCap * Long(SizeOf(Pointer)))
+    Dim nl As Pointer = Malloc(newCap * Long(SizeOf(Long)))
+    If IsNull(np) Or IsNull(nl) Then
+      If Not IsNull(np) Then
+        Free(np)
+      End If
+      If Not IsNull(nl) Then
+        Free(nl)
+      End If
+      Return
+    End If
+    Dim i As Long = 0
+    While i < g_stEvN Do
+      PtrWrite(PtrAdd(np, i * Long(SizeOf(Pointer))), Pointer, PtrRead(PtrAdd(g_stEvPtr, i * Long(SizeOf(Pointer))), Pointer))
+      PtrWrite(PtrAdd(nl, i * Long(SizeOf(Long))), Long, PtrRead(PtrAdd(g_stEvLen, i * Long(SizeOf(Long))), Long))
+      i = i + 1
+    End While
+    If Not IsNull(g_stEvPtr) Then
+      Free(g_stEvPtr)
+    End If
+    If Not IsNull(g_stEvLen) Then
+      Free(g_stEvLen)
+    End If
+    g_stEvPtr = np
+    g_stEvLen = nl
+    g_stEvCap = newCap
+  End If
+  PtrWrite(PtrAdd(g_stEvPtr, g_stEvN * Long(SizeOf(Pointer))), Pointer, p)
+  PtrWrite(PtrAdd(g_stEvLen, g_stEvN * Long(SizeOf(Long))), Long, n)
+  g_stEvN = g_stEvN + 1
+End Sub
+
+Public Sub ChatStreamDrain()
+  Dim i As Long = 0
+  While i < g_stEvN Do
+    Dim p As Pointer = PtrRead(PtrAdd(g_stEvPtr, i * Long(SizeOf(Pointer))), Pointer)
+    If Not IsNull(p) Then
+      Free(p)
+    End If
+    i = i + 1
+  End While
+  g_stEvN = 0
+End Sub
+
+' --- the lifecycle ---
+
+Private Sub ChatStreamFreeBufs()
+  If Not IsNull(g_stIds) Then
+    Free(g_stIds)
+  End If
+  If Not IsNull(g_stTextBuf) Then
+    Free(g_stTextBuf)
+  End If
+  If Not IsNull(g_stFeedBuf) Then
+    Free(g_stFeedBuf)
+  End If
+  If Not IsNull(g_stIdBuf) Then
+    Free(g_stIdBuf)
+  End If
+  ChatStreamDrain()
+  g_stIds = 0
+  g_stIdsCap = 0
+  g_stIdsN = 0
+  g_stIdsHead = 0
+  g_stTextBuf = 0
+  g_stTextLen = 0
+  g_stTextCap = 0
+  g_stFeedBuf = 0
+  g_stFeedLen = 0
+  g_stFeedCap = 0
+  g_stIdBuf = 0
+End Sub
+
+' Tear the stream down and release the gate (Begin's counterpart). Safe to
+' call after any Begin outcome.
+Public Sub ChatStreamEnd()
+  g_stMode = 0
+  CQ4StreamDestroy()
+  ChatStreamFreeBufs()
+  MutexUnlock(ByRef g_gate)
+End Sub
+
+' Prepare a streaming request: the gate, the normalize, the encode, the
+' engine opts, the parser, the detok, the SSE identity and the role chunk.
+' Returns 0 when the caller may open the stream; otherwise `out` carries the
+' JSON error body (and the gate is released again).
+Public Function ChatStreamBegin(ByRef a As Arena, reqDoc As JsonDoc, reqId As Integer, ByRef out As ChatOut) As Integer
+  ChatInit()
+  MutexLock(ByRef g_gate)
+  out.status = 200
+  out.contentType = "application/json"
+  out.body = 0
+  out.bodyLen = 0
+  g_stArena = a
+
+  ' --- reset the per-request engine state (the batch path's) ---
+  g_tokN = 0
+  g_doneGen = 0
+  g_donePromptTokens = 0
+  If Not IsNull(g_doneFinish) Then
+    Free(g_doneFinish)
+    g_doneFinish = 0
+  End If
+  If Not IsNull(g_errText) Then
+    Free(g_errText)
+    g_errText = 0
+  End If
+
+  ' --- the stream state ---
+  g_stMode = 1
+  g_stIdsCap = 1024
+  g_stIds = Malloc(g_stIdsCap * Long(8))
+  If IsNull(g_stIds) Then
+    g_stIdsCap = 0
+  End If
+  g_stIdsN = 0
+  g_stIdsHead = 0
+  g_stTextCap = 65536
+  g_stTextBuf = Malloc(g_stTextCap)
+  g_stTextLen = 0
+  g_stFeedCap = 65536
+  g_stFeedBuf = Malloc(g_stFeedCap)
+  g_stFeedLen = 0
+  g_stEvN = 0
+  g_stCallSeq = 0
+  If IsNull(g_stIds) Or IsNull(g_stTextBuf) Or IsNull(g_stFeedBuf) Then
+    ChatFail(ByRef a, ByRef out, 500, "server_error", "out of memory")
+    ChatStreamEnd()
+    Return -1
+  End If
+  TkDetokReset()
+
+  ' --- 1. normalize ---
+  Dim rc As Integer = ReqNormalize(ByRef a, reqDoc, reqId)
+  Dim norm As ReqNorm = ReqResult()
+  If norm.errCode = REQ_ERR_RANGE Then
+    ChatFail(ByRef a, ByRef out, 500, "server_error", "out of memory")
+    ChatStreamEnd()
+    Return -1
+  End If
+  If rc <> REQ_OK Then
+    ChatFail(ByRef a, ByRef out, 400, "invalid_request_error", norm.errMsg)
+    ChatStreamEnd()
+    Return -1
+  End If
+
+  ' --- 2. encode + render spans ---
+  rc = CQ4Encode(ByRef a, norm.doc, norm.msgsId, norm.toolsId, norm.addGen,
+                 norm.enableThinking, norm.reasoningEffort, norm.preserveThinking)
+  If rc <> CQ4_OK Then
+    ChatFail(ByRef a, ByRef out, 500, "server_error", CQ4Err())
+    ChatStreamEnd()
+    Return -1
+  End If
+  Dim prompt As Pointer = 0
+  rc = CQ4RenderSpans(ByRef a, ByRef prompt)
+  If rc <> CQ4_OK Then
+    ChatFail(ByRef a, ByRef out, 500, "server_error", CQ4Err())
+    ChatStreamEnd()
+    Return -1
+  End If
+  g_stPrompt = prompt
+  g_stPromptLen = Long(StrLen(prompt))
+
+  ' --- 3. the answer cap (service.py _prepare_text) ---
+  Dim maxNew As Long = norm.maxNew
+  Dim clip As Integer = 0
+  If maxNew <= 0 Then
+    Dim ctxL As Long = EngReadyCtx()
+    maxNew = ctxL - 8  ' CTX_SLACK
+    If maxNew < 1 Then
+      maxNew = 1
+    End If
+    clip = 1
+  End If
+
+  ' --- 4. the engine opts ---
+  Dim words As Pointer = ChatSamplingWords(ByRef a, reqDoc, reqId)
+  g_stOpts.maxNew = maxNew
+  g_stOpts.samplingWords = words
+  g_stOpts.clip = clip
+  g_stOpts.plainStarts = 0
+  g_stOpts.plainEnds = 0
+  g_stOpts.plainCount = CQ4PlainCount()
+  g_stOpts.cuts = 0
+  g_stOpts.cutCount = CQ4CutCount()
+  If g_stOpts.plainCount > 0 Then
+    g_stOpts.plainStarts = CQ4PlainStartsPtr()
+    g_stOpts.plainEnds = CQ4PlainEndsPtr()
+  End If
+  If g_stOpts.cutCount > 0 Then
+    g_stOpts.cuts = CQ4CutsPtr()
+  End If
+
+  ' --- the reply parser + the SSE identity ---
+  Dim thinking As Integer = 1
+  If norm.enableThinking = 0 Then
+    thinking = 0
+  End If
+  Dim sreset As Integer = CQ4StreamReset(thinking, norm.doc, norm.toolsId)
+  If sreset <> CQ4_OK Then
+    ChatFail(ByRef a, ByRef out, 500, "server_error", CQ4Err())
+    ChatStreamEnd()
+    Return -1
+  End If
+  g_stIncludeUsage = norm.includeUsage
+  g_stCreated = ChatNow()
+  Dim hex24 As Pointer = ChatRandHex(ByRef a, 24)
+  If IsNull(hex24) Then
+    ChatFail(ByRef a, ByRef out, 500, "server_error", "out of memory")
+    ChatStreamEnd()
+    Return -1
+  End If
+  g_stIdBuf = Malloc(34)
+  If IsNull(g_stIdBuf) Then
+    ChatFail(ByRef a, ByRef out, 500, "server_error", "out of memory")
+    ChatStreamEnd()
+    Return -1
+  End If
+  Dim pre9 As Pointer = "chatcmpl-"
+  Dim k As Integer = 0
+  While k < 9 Do
+    g_stIdBuf(k) = pre9(k)
+    k = k + 1
+  End While
+  k = 0
+  While k < 24 Do
+    g_stIdBuf(9 + k) = hex24(k)
+    k = k + 1
+  End While
+  g_stIdBuf(33) = 0
+
+  ' --- the opening chunk: the assistant role, an empty content ---
+  Dim roleDelta As Pointer = "{\"role\": \"assistant\", \"content\": \"\"}"
+  Dim rl As Long = 0
+  Dim rolePayload As Pointer = ChatDeltaPayload(roleDelta, ByRef rl)
+  If IsNull(rolePayload) Then
+    ChatFail(ByRef a, ByRef out, 500, "server_error", "out of memory")
+    ChatStreamEnd()
+    Return -1
+  End If
+  ChatEvPush(rolePayload, rl)
+
+  g_stMark = CQ4StreamMark()
+  Return 0
+End Function
+
+' The engine run with the pump: the reply callback is the batch one (its
+' stream branch feeds the ring); the caller's pumpCb ticks every 20 ms.
+Public Function ChatStreamRun(pumpCb As FuncPtr(arg As Pointer) As Integer, pumpArg As Pointer) As Integer
+  Return EngGenerateExPump(g_stOpts, g_stPrompt, g_stPromptLen, AddressOf(ChatTokCb), pumpCb, pumpArg)
+End Function
+
+' --- one pump tick ---
+
+' The parser's events as whole SSE payloads in the queue.
+Private Function ChatStreamSerialize() As Integer
+  Dim ec As Integer = CQ4StreamEventCount()
+  Dim i As Integer = 0
+  While i < ec Do
+    Dim kind As Integer = CQ4StreamEventKind(i)
+    Dim dl As Long = 0
+    If kind = 0 Then
+      Dim rt As Pointer = CQ4StreamEventText(i)
+      If IsNull(rt) Then
+        rt = ""
+      End If
+      ChatEvPush(ChatReasonDelta(rt, StrLen(rt), ByRef dl), dl)
+    End If
+    If kind = 1 Then
+      Dim ct As Pointer = CQ4StreamEventText(i)
+      If IsNull(ct) Then
+        ct = ""
+      End If
+      ChatEvPush(ChatContentDelta(ct, StrLen(ct), ByRef dl), dl)
+    End If
+    If kind = 2 Then
+      ChatEvPush(ChatToolDelta(CQ4StreamEventCall(i), ByRef dl), dl)
+      g_stCallSeq = g_stCallSeq + 1
+    End If
+    i = i + 1
+  End While
+  CQ4StreamEventsClear()
+  CQ4StreamRewind(g_stMark)
+  Return Integer(g_stEvN)
+End Function
+
+' Drain the ring, detokenize, feed the parser, serialize: the events to
+' write. -1: the reply could not be read (a token outside the vocabulary,
+' the buffer gave out, the parser failed) — the caller closes the stream.
+Private Function ChatStreamDrainRing() As Integer
+  SpinLockAcquire(ByRef g_stLock)
+  Dim head As Long = g_stIdsHead
+  Dim total As Long = g_stIdsN
+  SpinLockRelease(ByRef g_stLock)
+  If total > head Then
+    Dim delta As Long = total - head
+    ' pre-grow: a token emits at most 2048 token bytes + a held U+FFFD
+    Dim need As Long = Long(g_stTextLen) + delta * Long(2100)
+    If need > g_stTextCap Then
+      Dim newCap As Long = g_stTextCap
+      While newCap < need Do
+        newCap = newCap * Long(2)
+      End While
+      If newCap > 268435456 Then
+        Return -1
+      End If
+      Dim nb As Pointer = Malloc(newCap)
+      If IsNull(nb) Then
+        Return -1
+      End If
+      Dim j As Long = 0
+      While j < g_stTextLen Do
+        nb(j) = g_stTextBuf(j)
+        j = j + 1
+      End While
+      Free(g_stTextBuf)
+      g_stTextBuf = nb
+      g_stTextCap = newCap
+    End If
+    Dim fneed As Long = Long(g_stFeedLen) + delta * Long(2100)
+    If fneed > g_stFeedCap Then
+      Dim fnew As Long = g_stFeedCap
+      While fnew < fneed Do
+        fnew = fnew * Long(2)
+      End While
+      If fnew > 268435456 Then
+        Return -1
+      End If
+      Dim fb As Pointer = Malloc(fnew)
+      If IsNull(fb) Then
+        Return -1
+      End If
+      Dim j2 As Long = 0
+      While j2 < g_stFeedLen Do
+        fb(j2) = g_stFeedBuf(j2)
+        j2 = j2 + 1
+      End While
+      Free(g_stFeedBuf)
+      g_stFeedBuf = fb
+      g_stFeedCap = fnew
+    End If
+    Dim fail As Integer = 0
+    Dim pos As Integer = Integer(g_stTextLen)
+    Dim tcap As Integer = Integer(g_stTextCap)
+    SpinLockAcquire(ByRef g_stLock)
+    While (head < total) And (fail = 0) Do
+      Dim id As Long = PtrRead(PtrAdd(g_stIds, head * Long(8)), Long)
+      head = head + 1
+      Dim pos0 As Integer = pos
+      If TkDetokPush(id, g_stTextBuf, ByRef pos, tcap) <> 0 Then
+        fail = 1
+      Else
+        If pos > pos0 Then
+          Dim k As Integer = pos0
+          While k < pos Do
+            g_stFeedBuf(Long(g_stFeedLen)) = g_stTextBuf(k)
+            g_stFeedLen = g_stFeedLen + 1
+            k = k + 1
+          End While
+        End If
+      End If
+    End While
+    g_stIdsHead = head
+    SpinLockRelease(ByRef g_stLock)
+    If fail = 1 Then
+      Return -1
+    End If
+  End If
+  Return 0
+End Function
+
+Public Function ChatStreamPump() As Integer
+  If ChatStreamDrainRing() <> 0 Then
+    Return -1
+  End If
+  If g_stFeedLen > 0 Then
+    Dim frc As Integer = CQ4StreamFeed(g_stFeedBuf, Integer(g_stFeedLen), 0)
+    g_stFeedLen = 0
+    If frc <> CQ4_OK Then
+      Return -1
+    End If
+  End If
+  Return ChatStreamSerialize()
+End Function
+
+' The end of generation: flush the detok, feed with final=1, then the finish
+' chunk, the usage-only chunk when asked, and [DONE]. -1: unreadable reply.
+Public Function ChatStreamFinal() As Integer
+  ' the last tokens may not have been pumped yet: drain the ring first
+  If ChatStreamDrainRing() <> 0 Then
+    Return -1
+  End If
+  Dim oldPos As Integer = Integer(g_stTextLen)
+  If (g_stTextLen + 8) > g_stTextCap Then
+    Dim newCap As Long = g_stTextCap
+    While newCap < (g_stTextLen + 8) Do
+      newCap = newCap * Long(2)
+    End While
+    Dim nb As Pointer = Malloc(newCap)
+    If IsNull(nb) Then
+      Return -1
+    End If
+    Dim j As Long = 0
+    While j < g_stTextLen Do
+      nb(j) = g_stTextBuf(j)
+      j = j + 1
+    End While
+    Free(g_stTextBuf)
+    g_stTextBuf = nb
+    g_stTextCap = newCap
+  End If
+  Dim pos As Integer = oldPos
+  TkDetokFinal(g_stTextBuf, ByRef pos, Integer(g_stTextCap))
+  g_stTextLen = Long(pos)
+  If (g_stFeedLen + Long(pos - oldPos)) > g_stFeedCap Then
+    Dim fnew As Long = g_stFeedCap
+    While fnew < (g_stFeedLen + Long(pos - oldPos)) Do
+      fnew = fnew * Long(2)
+    End While
+    Dim fb As Pointer = Malloc(fnew)
+    If IsNull(fb) Then
+      Return -1
+    End If
+    Dim j2 As Long = 0
+    While j2 < g_stFeedLen Do
+      fb(j2) = g_stFeedBuf(j2)
+      j2 = j2 + 1
+    End While
+    Free(g_stFeedBuf)
+    g_stFeedBuf = fb
+    g_stFeedCap = fnew
+  End If
+  Dim k As Integer = oldPos
+  While k < pos Do
+    g_stFeedBuf(Long(g_stFeedLen)) = g_stTextBuf(k)
+    g_stFeedLen = g_stFeedLen + 1
+    k = k + 1
+  End While
+  Dim frc As Integer = CQ4StreamFeed(g_stFeedBuf, Integer(g_stFeedLen), 1)
+  g_stFeedLen = 0
+  If frc <> CQ4_OK Then
+    Return -1
+  End If
+  ChatStreamSerialize()
+
+  ' finish_reason (api/openai.py): tool_calls when calls completed and the
+  ' engine said stop; length on the engine's length; else stop
+  Dim nCalls As Integer = CQ4ParseCallCount()
+  Dim finishWord As Pointer = "stop"
+  If Not IsNull(g_doneFinish) Then
+    finishWord = g_doneFinish
+  End If
+  Dim finish As Pointer = "stop"
+  If (nCalls > 0) And StrEq(finishWord, "stop") Then
+    finish = "tool_calls"
+  Else
+    If StrEq(finishWord, "length") Then
+      finish = "length"
+    End If
+  End If
+  Dim fl As Long = 0
+  ChatEvPush(ChatFinishPayload(finish, g_donePromptTokens, g_doneGen, ByRef fl), fl)
+  If g_stIncludeUsage = 1 Then
+    Dim ul As Long = 0
+    ChatEvPush(ChatUsageChunkPayload(g_donePromptTokens, g_doneGen, ByRef ul), ul)
+  End If
+  Dim dn As Pointer = Malloc(16)
+  If IsNull(dn) Then
+    Return -1
+  End If
+  Dim done14 As Pointer = "data: [DONE]\n\n"
+  Dim i As Integer = 0
+  While i < 14 Do
+    dn(i) = done14(i)
+    i = i + 1
+  End While
+  dn(14) = 0
+  ChatEvPush(dn, 14)
+  Return Integer(g_stEvN)
+End Function

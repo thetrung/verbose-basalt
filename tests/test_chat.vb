@@ -160,6 +160,47 @@ End Function
 
 ' =============================================================================
 
+
+' Every data event is valid JSON — the chunk structure, not just substrings.
+Private Function TVerifyChunks(ByRef a As Arena, sse As Pointer, sseLen As Long) As Integer
+  If IsNull(sse) Then
+    Return -1
+  End If
+  Dim at As Long = 0
+  Dim count As Integer = 0
+  While True Do
+    Dim rel As Long = TFindStr(PtrAdd(sse, at), sseLen - at, "data: ")
+    If rel < 0 Then
+      Return count
+    End If
+    at = at + rel + 6
+    Dim le As Long = at
+    While (le < sseLen) And (sse(le) <> 10) Do
+      le = le + 1
+    End While
+    Dim plen As Long = le - at
+    If (plen > 0) And (sse(at) = 123) Then
+      ' a JSON chunk: it must parse
+      Dim pb As Pointer = ArenaAllocBytes(ByRef a, plen + 1)
+      If IsNull(pb) Then
+        Return -1
+      End If
+      Dim j As Long = 0
+      While j < plen Do
+        pb(j) = sse(at + j)
+        j = j + 1
+      End While
+      pb(plen) = 0
+      Dim d As JsonDoc = JsonParse(ByRef a, pb)
+      If Not d.ok Then
+        Return -1
+      End If
+      count = count + 1
+    End If
+    at = le + 1
+  End While
+End Function
+
 Test "chat: non-streaming reasoning + content"
   Assert TSetup() = 0
   Dim a As Arena = ArenaCreate(4194304)
@@ -217,6 +258,8 @@ Test "chat: streaming SSE chunk sequence"
   Assert TFindStr(out.body, bl, "data: [DONE]") >= 0
   ' every data line is framed
   Assert TFindStr(out.body, bl, "\n\ndata: ") >= 0
+  ' and every chunk parses as JSON
+  Assert TVerifyChunks(ByRef a, out.body, bl) = 4
   ArenaDestroy(ByRef a)
   TEnd()
 End Test

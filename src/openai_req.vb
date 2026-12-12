@@ -129,6 +129,13 @@ End Function
 ' small helpers
 ' =============================================================================
 
+' Does this request ask for an SSE stream? (the truthiness ReqNormalize
+' applies to "stream": the router's peek, so a bad stream value still goes
+' the batch way and gets its 400 from the normalize.)
+Public Function ReqWantsStream(reqDoc As JsonDoc, reqId As Integer) As Integer
+  Return ReqTruthy(reqDoc, JsonGet(ByRef reqDoc, reqId, "stream"))
+End Function
+
 ' Python truthiness (str non-empty, numbers non-zero, bool, list/object
 ' non-empty, None/missing false).
 Private Function ReqTruthy(reqDoc As JsonDoc, id As Integer) As Integer

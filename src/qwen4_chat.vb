@@ -2927,3 +2927,632 @@ Public Sub CQ4ParseDestroy()
     g_q4pAlive = 0
   End If
 End Sub
+
+' =============================================================================
+' M2d: the incremental feed parser (Qwen4Parser.feed parity, by_id dialect)
+' =============================================================================
+'
+' The same reply parsed as it streams: CQ4StreamFeed takes the Detokenizer's
+' output chunk by chunk, queues the events the SSE layer writes as deltas
+' (reasoning text, content text, a completed tool call), and holds back what
+' is not decided yet — a call opener inside the thinking whose name has not
+' arrived. CQ4StreamFeed(final=1) resolves the holds with the single pass's
+' semantics and flushes what is left (an unterminated call becomes content;
+' the flush text is the opener mark + the body, unmarked like the server's).
+' The combined events of any cut of the reply equal the single pass's three
+' outputs — the fixture's cut-invariance contract.
+'
+' The marks are the Detokenizer's characters, pushed atomically (tokenizer.vb
+' TkDetokPush): a partial mark never reaches the buffer, so the by_id tag
+' hold is vacuous and mark-less text goes out whole.
+'
+' Divergence from Python's stream_tools=True: a call is emitted whole at its
+' close mark — no tool_start/tool_args pieces — so the _scan/_close_scan
+' machinery is not ported. The joined arguments and the final call match;
+' Python's stream_tools=False behaves the same way.
+'
+' Events are drained by the caller (CQ4StreamEventsClear); the text they
+' point at is parser-arena memory, so the driver rewinds the arena to its
+' mark (CQ4StreamMark/CQ4StreamRewind) once the events are written.
+
+Private Static g_q4sAlive As Integer = 0
+Private Static g_q4sBuf As Pointer = 0          ' the unconsumed bytes
+Private Static g_q4sBufLen As Integer = 0
+Private Static g_q4sBufCap As Integer = 0
+Private Static g_q4sState As Integer = 0
+Private Static g_q4sLead As Integer = 0
+Private Static g_q4sThinkOpen As Integer = 0
+Private Static g_q4sTail(4) As Byte             ' a cut inside a character:
+Private Static g_q4sTailN As Integer = 0        ' its held first bytes
+Private Static g_q4sEvN As Integer = 0
+Private Static g_q4sEvCap As Integer = 0
+Private Static g_q4sEvKind As Pointer = 0       ' Integer[]
+Private Static g_q4sEvText As Pointer = 0       ' Pointer[]
+Private Static g_q4sEvCall As Pointer = 0       ' Integer[]
+
+Private Static CQ4S_EV_REASONING As Integer = 0
+Private Static CQ4S_EV_CONTENT As Integer = 1
+Private Static CQ4S_EV_TOOL As Integer = 2
+
+Public Function CQ4StreamEventCount() As Integer
+  Return g_q4sEvN
+End Function
+
+Public Function CQ4StreamEventKind(i As Integer) As Integer
+  If (i < 0) Or (i >= g_q4sEvN) Then
+    Return -1
+  End If
+  Return PtrRead(PtrAdd(g_q4sEvKind, Long(i) * Long(SizeOf(Integer))), Integer)
+End Function
+
+' The event's text (kinds REASONING/CONTENT): parser-arena, NUL-terminated.
+Public Function CQ4StreamEventText(i As Integer) As Pointer
+  If (i < 0) Or (i >= g_q4sEvN) Then
+    Return 0
+  End If
+  Return PtrRead(PtrAdd(g_q4sEvText, Long(i) * Long(SizeOf(Pointer))), Pointer)
+End Function
+
+' The event's call pool index (kind TOOL): read via the CQ4ParseCall* pool.
+Public Function CQ4StreamEventCall(i As Integer) As Integer
+  If (i < 0) Or (i >= g_q4sEvN) Then
+    Return -1
+  End If
+  Return PtrRead(PtrAdd(g_q4sEvCall, Long(i) * Long(SizeOf(Integer))), Integer)
+End Function
+
+Public Sub CQ4StreamEventsClear()
+  g_q4sEvN = 0
+End Sub
+
+' The parser arena's mark/rewind: the driver rewinds after the events are
+' written, so a long stream's arena stays one tick's worth.
+Public Function CQ4StreamMark() As Long
+  Return ArenaMark(ByRef g_q4pArena)
+End Function
+
+Public Sub CQ4StreamRewind(mark As Long)
+  ArenaRewind(ByRef g_q4pArena, mark)
+End Sub
+
+Public Function CQ4StreamReset(thinking As Integer, toolsDoc As JsonDoc, toolsId As Integer) As Integer
+  CQ4ParseReset(thinking, toolsDoc, toolsId)
+  g_q4Failed = 0
+  g_q4sAlive = 1
+  g_q4sBufCap = 8192
+  g_q4sBuf = Malloc(g_q4sBufCap)
+  If IsNull(g_q4sBuf) Then
+    g_q4sAlive = 0
+    CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+    Return g_q4ErrCode
+  End If
+  g_q4sBufLen = 0
+  g_q4sTailN = 0
+  g_q4sState = g_q4pState
+  g_q4sLead = 0
+  g_q4sThinkOpen = 0
+  g_q4sEvN = 0
+  g_q4sEvCap = 64
+  g_q4sEvKind = Malloc(Long(g_q4sEvCap) * Long(SizeOf(Integer)))
+  g_q4sEvText = Malloc(Long(g_q4sEvCap) * Long(SizeOf(Pointer)))
+  g_q4sEvCall = Malloc(Long(g_q4sEvCap) * Long(SizeOf(Integer)))
+  If IsNull(g_q4sEvKind) Or IsNull(g_q4sEvText) Or IsNull(g_q4sEvCall) Then
+    g_q4sAlive = 0
+    CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+    Return g_q4ErrCode
+  End If
+  Return CQ4_OK
+End Function
+
+Public Sub CQ4StreamDestroy()
+  If Not IsNull(g_q4sBuf) Then
+    Free(g_q4sBuf)
+  End If
+  If Not IsNull(g_q4sEvKind) Then
+    Free(g_q4sEvKind)
+  End If
+  If Not IsNull(g_q4sEvText) Then
+    Free(g_q4sEvText)
+  End If
+  If Not IsNull(g_q4sEvCall) Then
+    Free(g_q4sEvCall)
+  End If
+  g_q4sBuf = 0
+  g_q4sBufLen = 0
+  g_q4sBufCap = 0
+  g_q4sTailN = 0
+  g_q4sEvKind = 0
+  g_q4sEvText = 0
+  g_q4sEvCall = 0
+  g_q4sEvN = 0
+  g_q4sEvCap = 0
+  g_q4sAlive = 0
+  CQ4ParseDestroy()
+End Sub
+
+' --- buffer helpers ---
+
+Private Function CQ4SGrowBuf(need As Integer) As Integer
+  If need <= g_q4sBufCap Then
+    Return 1
+  End If
+  Dim newCap As Integer = g_q4sBufCap
+  If newCap < 8192 Then
+    newCap = 8192
+  End If
+  While newCap < need Do
+    newCap = newCap * 2
+  End While
+  Dim nb As Pointer = Malloc(newCap)
+  If IsNull(nb) Then
+    Return 0
+  End If
+  Dim i As Integer = 0
+  While i < g_q4sBufLen Do
+    nb(i) = g_q4sBuf(i)
+    i = i + 1
+  End While
+  Free(g_q4sBuf)
+  g_q4sBuf = nb
+  g_q4sBufCap = newCap
+  Return 1
+End Function
+
+Private Sub CQ4SConsume(n As Integer)
+  If n <= 0 Then
+    Return
+  End If
+  Dim i As Integer = 0
+  While i < (g_q4sBufLen - n) Do
+    g_q4sBuf(i) = g_q4sBuf(i + n)
+    i = i + 1
+  End While
+  g_q4sBufLen = g_q4sBufLen - n
+End Sub
+
+Private Function CQ4SGrowEvs(need As Integer) As Integer
+  If need <= g_q4sEvCap Then
+    Return 1
+  End If
+  Dim newCap As Integer = g_q4sEvCap
+  If newCap < 64 Then
+    newCap = 64
+  End If
+  While newCap < need Do
+    newCap = newCap * 2
+  End While
+  Dim nk As Pointer = Malloc(Long(newCap) * Long(SizeOf(Integer)))
+  Dim nt As Pointer = Malloc(Long(newCap) * Long(SizeOf(Pointer)))
+  Dim nc As Pointer = Malloc(Long(newCap) * Long(SizeOf(Integer)))
+  If IsNull(nk) Or IsNull(nt) Or IsNull(nc) Then
+    If Not IsNull(nk) Then
+      Free(nk)
+    End If
+    If Not IsNull(nt) Then
+      Free(nt)
+    End If
+    If Not IsNull(nc) Then
+      Free(nc)
+    End If
+    Return 0
+  End If
+  Dim i As Integer = 0
+  While i < g_q4sEvN Do
+    Dim ok As Integer = PtrRead(PtrAdd(g_q4sEvKind, Long(i) * Long(SizeOf(Integer))), Integer)
+    Dim ot As Pointer = PtrRead(PtrAdd(g_q4sEvText, Long(i) * Long(SizeOf(Pointer))), Pointer)
+    Dim oc As Integer = PtrRead(PtrAdd(g_q4sEvCall, Long(i) * Long(SizeOf(Integer))), Integer)
+    PtrWrite(PtrAdd(nk, Long(i) * Long(SizeOf(Integer))), Integer, ok)
+    PtrWrite(PtrAdd(nt, Long(i) * Long(SizeOf(Pointer))), Pointer, ot)
+    PtrWrite(PtrAdd(nc, Long(i) * Long(SizeOf(Integer))), Integer, oc)
+    i = i + 1
+  End While
+  Free(g_q4sEvKind)
+  Free(g_q4sEvText)
+  Free(g_q4sEvCall)
+  g_q4sEvKind = nk
+  g_q4sEvText = nt
+  g_q4sEvCall = nc
+  g_q4sEvCap = newCap
+  Return 1
+End Function
+
+' Queue one event. src/text: the raw bytes (marks included); the event
+' carries the unmarked text (the server's _event_text). track=1 updates the
+' code tracker (the server's _reasoning/_track); the failed-call text does
+' not track (its Event append is direct).
+Private Sub CQ4SEmit(kind As Integer, src As Pointer, srcLen As Integer, track As Integer)
+  If IsNull(src) Then
+    Return
+  End If
+  If (track = 1) And (srcLen > 0) Then
+    CQ4PTrack(src, 0, srcLen)
+  End If
+  Dim u As Pointer = CQ4PUnmark(src, srcLen)
+  If IsNull(u) Then
+    CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+    Return
+  End If
+  If CQ4SGrowEvs(g_q4sEvN + 1) = 0 Then
+    CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+    Return
+  End If
+  PtrWrite(PtrAdd(g_q4sEvKind, Long(g_q4sEvN) * Long(SizeOf(Integer))), Integer, kind)
+  PtrWrite(PtrAdd(g_q4sEvText, Long(g_q4sEvN) * Long(SizeOf(Pointer))), Pointer, u)
+  PtrWrite(PtrAdd(g_q4sEvCall, Long(g_q4sEvN) * Long(SizeOf(Integer))), Integer, -1)
+  g_q4sEvN = g_q4sEvN + 1
+End Sub
+
+' Queue a completed-call event (the call pool's index ci).
+Private Sub CQ4SEmitCall(ci As Integer)
+  If CQ4SGrowEvs(g_q4sEvN + 1) = 0 Then
+    CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+    Return
+  End If
+  PtrWrite(PtrAdd(g_q4sEvKind, Long(g_q4sEvN) * Long(SizeOf(Integer))), Integer, CQ4S_EV_TOOL)
+  PtrWrite(PtrAdd(g_q4sEvText, Long(g_q4sEvN) * Long(SizeOf(Pointer))), Pointer, 0)
+  PtrWrite(PtrAdd(g_q4sEvCall, Long(g_q4sEvN) * Long(SizeOf(Integer))), Integer, ci)
+  g_q4sEvN = g_q4sEvN + 1
+End Sub
+
+' The call's name and kind-5 string arguments with their marks back as tags
+' (the single pass does this over all calls at the end of the reply).
+Private Sub CQ4SUnmarkCall(ci As Integer)
+  If (ci < 0) Or (ci >= g_q4pCallCount) Then
+    Return
+  End If
+  If Not IsNull(g_q4pCallName(ci)) Then
+    Dim nm As Pointer = CQ4PUnmark(g_q4pCallName(ci), StrLen(g_q4pCallName(ci)))
+    If Not IsNull(nm) Then
+      g_q4pCallName(ci) = nm
+    End If
+  End If
+  Dim aj As Integer = g_q4pCallArgStart(ci)
+  Dim kend As Integer = aj + g_q4pCallArgCnt(ci)
+  While aj < kend Do
+    If g_q4pArgKind(aj) = 5 Then
+      If Not IsNull(g_q4pArgStr(aj)) Then
+        Dim av As Pointer = CQ4PUnmark(g_q4pArgStr(aj), StrLen(g_q4pArgStr(aj)))
+        If Not IsNull(av) Then
+          g_q4pArgStr(aj) = av
+        End If
+      End If
+    End If
+    aj = aj + 1
+  End While
+End Sub
+
+' The unterminated-call flush text: the opener mark + what is held, raw.
+Private Function CQ4SOpenCallText(heldLen As Integer) As Pointer
+  Dim buf As Pointer = Malloc(heldLen + 5)
+  If IsNull(buf) Then
+    Return 0
+  End If
+  buf(0) = 243
+  buf(1) = 176
+  buf(2) = 184
+  buf(3) = 136  ' <tool_call>
+  Dim i As Integer = 0
+  While i < heldLen Do
+    buf(4 + i) = g_q4sBuf(i)
+    i = i + 1
+  End While
+  Return buf
+End Function
+
+' The trailing bytes of an incomplete UTF-8 sequence (0..3): a feed cut
+' inside a character holds them for the next one. A stray run without a
+' lead is not held (the Detokenizer would have replaced it already).
+Private Function CQ4STailIncomplete() As Integer
+  Dim n As Integer = g_q4sBufLen
+  If n = 0 Then
+    Return 0
+  End If
+  Dim limit As Integer = n - 4
+  If limit < 0 Then
+    limit = 0
+  End If
+  Dim i As Integer = n - 1
+  Dim cont As Integer = 0
+  While (i >= limit) And ((Long(g_q4sBuf(i)) And 255) >= 128) And ((Long(g_q4sBuf(i)) And 255) < 192) Do
+    cont = cont + 1
+    i = i - 1
+  End While
+  If (i < limit) Or (i < 0) Then
+    Return 0
+  End If
+  Dim lead As Integer = Long(g_q4sBuf(i)) And 255
+  If lead < 192 Then
+    Return 0
+  End If
+  Dim need As Integer = 2
+  If lead >= 240 Then
+    need = 4
+  Else
+    If lead >= 224 Then
+      need = 3
+    End If
+  End If
+  If (cont + 1) < need Then
+    Return cont + 1
+  End If
+  Return 0
+End Function
+
+' Feed the reply's next bytes. final=1: this is the end of the reply — the
+' holds resolve with the single pass's semantics and the rest flushes.
+Public Function CQ4StreamFeed(text As Pointer, textLen As Integer, final As Integer) As Integer
+  If g_q4sAlive = 0 Then
+    Return CQ4_ERR_RANGE
+  End If
+  g_q4Failed = 0
+  ' the held tail (a cut inside a character) goes back after the held bytes
+  ' and before the new text (it WAS the buffer's trailing bytes)
+  If g_q4sTailN > 0 Then
+    If CQ4SGrowBuf(g_q4sBufLen + g_q4sTailN + textLen) = 0 Then
+      CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+      Return g_q4ErrCode
+    End If
+    Dim si As Integer = 0
+    While si < g_q4sTailN Do
+      g_q4sBuf(g_q4sBufLen + si) = g_q4sTail(si)
+      si = si + 1
+    End While
+    g_q4sBufLen = g_q4sBufLen + g_q4sTailN
+    g_q4sTailN = 0
+  End If
+  If (textLen > 0) And (Not IsNull(text)) Then
+    If CQ4SGrowBuf(g_q4sBufLen + textLen) = 0 Then
+      CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+      Return g_q4ErrCode
+    End If
+    Dim ai As Integer = 0
+    While ai < textLen Do
+      g_q4sBuf(g_q4sBufLen + ai) = text(ai)
+      ai = ai + 1
+    End While
+    g_q4sBufLen = g_q4sBufLen + textLen
+  End If
+  ' a cut inside a character: hold its first bytes for the next feed (the
+  ' final feed lets them go — the real Detokenizer never splits one)
+  If final = 0 Then
+    Dim tailN As Integer = CQ4STailIncomplete()
+    If tailN > 0 Then
+      Dim ti As Integer = 0
+      While ti < tailN Do
+        g_q4sTail(ti) = g_q4sBuf(g_q4sBufLen - tailN + ti)
+        ti = ti + 1
+      End While
+      g_q4sTailN = tailN
+      g_q4sBufLen = g_q4sBufLen - tailN
+    End If
+  End If
+
+  Dim hold As Integer = 0
+  While (g_q4sBufLen > 0) And (hold = 0) Do
+    If (g_q4sState = CQ4P_ST_REASONING) Or ((g_q4sState = CQ4P_ST_CONTENT) And (g_q4sThinkOpen = 1)) Then
+      ' --- reasoning branch ---
+      If g_q4sLead = 1 Then
+        g_q4sLead = 0
+        While (g_q4sBufLen > 0) And ((Long(g_q4sBuf(0)) And 255) = 10) Do
+          CQ4SConsume(1)
+        End While
+      End If
+      Dim i As Integer = CQ4PFindMark(CQ4P_MK_THINK_CLOSE, g_q4sBuf, 0, g_q4sBufLen)
+      Dim c As Integer = CQ4PFindMark(CQ4P_MK_CALL_OPEN, g_q4sBuf, 0, g_q4sBufLen)
+      If (c >= 0) And ((i < 0) Or (c < i)) Then
+        ' a call opener inside the thinking: the model's call, or text?
+        CQ4PSnapTrack()
+        If c > 0 Then
+          CQ4PTrack(g_q4sBuf, 0, c)
+        End If
+        Dim opens As Integer = 0
+        If Not CQ4PInCode() Then
+          If CQ4PBlank(AddressOf(g_q4pLine(0)), 0, g_q4pLineLen) Then
+            opens = 1
+          End If
+        End If
+        CQ4PRestoreTrack()
+        If opens = 1 Then
+          Dim rs As Integer = c + 4
+          While rs < g_q4sBufLen Do
+            If Not CQ4IsWs(Long(g_q4sBuf(rs)) And 255) Then
+              Break
+            End If
+            rs = rs + 1
+          End While
+          If (g_q4sBufLen - rs) < 10 Then
+            If final = 1 Then
+              ' the name can never arrive now: the opener is text
+              CQ4SEmit(CQ4S_EV_REASONING, g_q4sBuf, c + 4, 1)
+              CQ4SConsume(c + 4)
+              Continue
+            End If
+            hold = 1  ' the name has not arrived: hold until it does
+          Else
+            If Not CQ4PStartsWith(PtrAdd(g_q4sBuf, rs), "<function=") Then
+              CQ4SEmit(CQ4S_EV_REASONING, g_q4sBuf, c + 4, 1)
+              CQ4SConsume(c + 4)
+              Continue
+            End If
+            If c > 0 Then
+              CQ4SEmit(CQ4S_EV_REASONING, g_q4sBuf, c, 1)
+            End If
+            CQ4SConsume(c + 4)
+            g_q4sThinkOpen = 1
+            g_q4sLead = 0
+            CQ4PResetTrack()
+            g_q4sState = CQ4P_ST_CALL
+            Continue
+          End If
+        Else
+          ' not a call: the opener is reasoning text
+          CQ4SEmit(CQ4S_EV_REASONING, g_q4sBuf, c + 4, 1)
+          CQ4SConsume(c + 4)
+          Continue
+        End If
+      End If
+      If hold = 1 Then
+        Break
+      End If
+      If i < 0 Then
+        ' no more tags: the rest is reasoning (by_id holds nothing back)
+        CQ4SEmit(CQ4S_EV_REASONING, g_q4sBuf, g_q4sBufLen, 1)
+        CQ4SConsume(g_q4sBufLen)
+        Break
+      End If
+      ' a think close (by_id: never a quoted mention)
+      If i > 0 Then
+        CQ4SEmit(CQ4S_EV_REASONING, g_q4sBuf, i, 1)
+      End If
+      CQ4SConsume(i + 4)
+      g_q4sState = CQ4P_ST_CONTENT
+      g_q4sLead = 0  ' Qwen4Parser: trim_newlines=False
+      g_q4sThinkOpen = 0
+      Dim nl(2) As Byte
+      nl(0) = 10
+      CQ4PTrack(AddressOf(nl(0)), 0, 1)
+      CQ4PResetTrackKeepFence()
+      Continue
+    End If
+
+    If g_q4sState = CQ4P_ST_CONTENT Then
+      ' --- content branch ---
+      If g_q4sLead = 1 Then
+        g_q4sLead = 0
+        While (g_q4sBufLen > 0) And ((Long(g_q4sBuf(0)) And 255) = 10) Do
+          CQ4SConsume(1)
+        End While
+      End If
+      Dim i2 As Integer = CQ4PFindMark(CQ4P_MK_CALL_OPEN, g_q4sBuf, 0, g_q4sBufLen)
+      If i2 < 0 Then
+        CQ4SEmit(CQ4S_EV_CONTENT, g_q4sBuf, g_q4sBufLen, 1)
+        CQ4SConsume(g_q4sBufLen)
+        Break
+      End If
+      ' by_id: an opener in the answer always opens the call
+      If i2 > 0 Then
+        CQ4SEmit(CQ4S_EV_CONTENT, g_q4sBuf, i2, 1)
+      End If
+      CQ4SConsume(i2 + 4)
+      g_q4sState = CQ4P_ST_CALL
+      Continue
+    End If
+
+    ' --- call branch ---
+    Dim i3 As Integer = CQ4PFindMark(CQ4P_MK_CALL_CLOSE, g_q4sBuf, 0, g_q4sBufLen)
+    If i3 < 0 Then
+      hold = 1  ' the close has not arrived (final: the flush closes it)
+      Break
+    End If
+    Dim bodyLen As Integer = i3
+    Dim bodyStr As Pointer = CQ4PCopyN(g_q4sBuf, bodyLen)
+    If IsNull(bodyStr) Then
+      CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+      Return g_q4ErrCode
+    End If
+    ' the name for the schema lookup: body.strip()[10:] up to ">"
+    Dim bs As Pointer = CQ4Strip(ByRef g_q4pArena, bodyStr)
+    Dim schemaId As Integer = -1
+    If StrLen(bs) >= 10 Then
+      Dim gt2 As Integer = CQ4PFind(">", bs, 10, StrLen(bs))
+      If gt2 >= 0 Then
+        schemaId = CQ4PToolByName(CQ4PCopyN(AddressOf(bs(10)), gt2 - 10))
+      Else
+        schemaId = CQ4PToolByName(CQ4PCopyN(AddressOf(bs(10)), StrLen(bs) - 10))
+      End If
+    Else
+      schemaId = CQ4PToolByName("")
+    End If
+    CQ4SConsume(bodyLen + 4)
+    If CQ4PparseToolCall(bodyStr, bodyLen, schemaId) <> 0 Then
+      ' a call that does not parse is text: the tags go back as their text
+      Dim raw As Pointer = Malloc(bodyLen + 9)
+      If IsNull(raw) Then
+        CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+        Return g_q4ErrCode
+      End If
+      raw(0) = 243
+      raw(1) = 176
+      raw(2) = 184
+      raw(3) = 136  ' <tool_call>
+      Dim k As Integer = 0
+      While k < bodyLen Do
+        raw(4 + k) = bodyStr(k)
+        k = k + 1
+      End While
+      raw(4 + bodyLen) = 243
+      raw(5 + bodyLen) = 176
+      raw(6 + bodyLen) = 184
+      raw(7 + bodyLen) = 135  ' </tool_call>
+      Dim whichKind As Integer = CQ4S_EV_CONTENT
+      If g_q4sThinkOpen = 1 Then
+        whichKind = CQ4S_EV_REASONING
+      End If
+      CQ4SEmit(whichKind, raw, bodyLen + 8, 0)
+      Free(raw)
+      g_q4sState = CQ4P_ST_CONTENT
+      g_q4sLead = 1
+      Continue
+    End If
+    ' the completed call: unmark its name and string values, queue it
+    Dim ci As Integer = g_q4pCallCount - 1
+    CQ4SUnmarkCall(ci)
+    CQ4SEmitCall(ci)
+    g_q4sState = CQ4P_ST_CONTENT
+    g_q4sLead = 1
+    Continue
+  End While
+
+  If g_q4Failed = 1 Then
+    Return g_q4ErrCode
+  End If
+
+  If final = 1 Then
+    Dim thinks As Integer = 0
+    If (g_q4sState = CQ4P_ST_REASONING) Or ((g_q4sState = CQ4P_ST_CONTENT) And (g_q4sThinkOpen = 1)) Then
+      thinks = 1
+    End If
+    Dim isTC As Integer = 0
+    If g_q4sBufLen = 4 Then
+      If (Long(g_q4sBuf(0)) And 255) = 243 Then
+        If (Long(g_q4sBuf(1)) And 255) = 176 Then
+          If (Long(g_q4sBuf(2)) And 255) = 184 Then
+            If (Long(g_q4sBuf(3)) And 255) = 130 Then
+              isTC = 1
+            End If
+          End If
+        End If
+      End If
+    End If
+    If (thinks = 1) And (isTC = 1) Then
+      ' the output ends on the held tag: the thinking's end
+      g_q4sBufLen = 0
+      g_q4sState = CQ4P_ST_CONTENT
+      g_q4sThinkOpen = 0
+    End If
+    If g_q4sBufLen > 0 Then
+      If g_q4sState = CQ4P_ST_CALL Then
+        ' an unterminated call becomes content: the opener + the body
+        Dim raw2 As Pointer = CQ4SOpenCallText(g_q4sBufLen)
+        If IsNull(raw2) Then
+          CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+          Return g_q4ErrCode
+        End If
+        CQ4SEmit(CQ4S_EV_CONTENT, raw2, g_q4sBufLen + 4, 0)
+        Free(raw2)
+      Else
+        Dim kindE As Integer = CQ4S_EV_CONTENT
+        If thinks = 1 Then
+          kindE = CQ4S_EV_REASONING
+        End If
+        CQ4SEmit(kindE, g_q4sBuf, g_q4sBufLen, 0)
+      End If
+      g_q4sBufLen = 0
+    End If
+  End If
+
+  If g_q4Failed = 1 Then
+    Return g_q4ErrCode
+  End If
+  Return CQ4_OK
+End Function

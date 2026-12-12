@@ -1212,9 +1212,18 @@ Private Function EngSpanWordsLen(opts As EngGenOpts) As Long
   Return total
 End Function
 
-' Run one solo-text request with the full GENT line; then block until
-' DONE/ERR/engine-EOF, exactly like EngGenerate. Returns the same codes.
-Public Function EngGenerateEx(opts As EngGenOpts, prompt As Pointer, promptLen As Long, cb As FuncPtr(kind As Integer, data As Pointer, dataLen As Long) As Integer) As Integer
+' The pump hook of EngGenerateExPump: called from the WAITING thread every
+' ~20 ms while the request runs (arg = whatever the caller passed). It must
+' not block longer than a tick; Eng* APIs are safe on it (it runs on the
+' thread that called EngGenerateExPump — only the reply callback is
+' reader-thread).
+Public Static PUMP_TICK_US As Long = 20000
+
+' EngGenerateEx with a pump: same as EngGenerateEx, but the wait loop calls
+' pumpCb(pumpArg) every PUMP_TICK_US from the waiting thread. The streaming
+' pipeline drains the engine's tokens on the pump (all HTTP writes stay on
+' the handler thread; the reply callback only accumulates ids).
+Public Function EngGenerateExPump(opts As EngGenOpts, prompt As Pointer, promptLen As Long, cb As FuncPtr(kind As Integer, data As Pointer, dataLen As Long) As Integer, pumpCb As FuncPtr(arg As Pointer) As Integer, pumpArg As Pointer) As Integer
   SpinLockAcquire(ByRef g_lock)
   If g_ready = 0 Then
     SpinLockRelease(ByRef g_lock)
@@ -1229,7 +1238,13 @@ Public Function EngGenerateEx(opts As EngGenOpts, prompt As Pointer, promptLen A
   g_reqRc = ENG_GEN_EOF
   g_reqCb = cb
   SpinLockRelease(ByRef g_lock)
+  Return EngRunEx(opts, prompt, promptLen, pumpCb, pumpArg)
+End Function
 
+' The write + wait core shared by EngGenerateEx and EngGenerateExPump. The
+' request must already be armed (g_reqActive set); on return the slot is
+' idle again.
+Private Function EngRunEx(opts As EngGenOpts, prompt As Pointer, promptLen As Long, pumpCb As FuncPtr(arg As Pointer) As Integer, pumpArg As Pointer) As Integer
   ' --- assemble the head: GENT <max_new>[sampling][ clip=1] <nbytes>[spans] ---
   Dim samLen As Long = 0
   If Not IsNull(opts.samplingWords) Then
@@ -1345,7 +1360,12 @@ Public Function EngGenerateEx(opts As EngGenOpts, prompt As Pointer, promptLen A
   SpinLockRelease(ByRef g_wlock)
   Free(msg)
 
-  ' Wait for the request to end.
+  ' Wait for the request to end, pumping every tick when a pump was given.
+  Dim ticks As Long = 0
+  Dim tickUs As Long = PUMP_TICK_US
+  If tickUs < 1000 Then
+    tickUs = 1000
+  End If
   While True Do
     SpinLockAcquire(ByRef g_lock)
     Dim done As Integer = g_reqDone
@@ -1358,8 +1378,34 @@ Public Function EngGenerateEx(opts As EngGenOpts, prompt As Pointer, promptLen A
       SpinLockRelease(ByRef g_lock)
       Return rc
     End If
-    usleep(500)
+    If IsNull(pumpCb) Then
+      usleep(500)
+    Else
+      usleep(tickUs)
+      ticks = ticks + 1
+      pumpCb(pumpArg)
+    End If
   End While
+End Function
+
+' Run one solo-text request with the full GENT line; then block until
+' DONE/ERR/engine-EOF, exactly like EngGenerate. Returns the same codes.
+Public Function EngGenerateEx(opts As EngGenOpts, prompt As Pointer, promptLen As Long, cb As FuncPtr(kind As Integer, data As Pointer, dataLen As Long) As Integer) As Integer
+  SpinLockAcquire(ByRef g_lock)
+  If g_ready = 0 Then
+    SpinLockRelease(ByRef g_lock)
+    Return ENG_GEN_NOT_READY
+  End If
+  If g_reqActive <> 0 Then
+    SpinLockRelease(ByRef g_lock)
+    Return ENG_GEN_BUSY
+  End If
+  g_reqActive = 1
+  g_reqDone = 0
+  g_reqRc = ENG_GEN_EOF
+  g_reqCb = cb
+  SpinLockRelease(ByRef g_lock)
+  Return EngRunEx(opts, prompt, promptLen, 0, 0)
 End Function
 
 ' Run one solo-text request with the bare GENT line: write "GENT <max_new>
@@ -1389,6 +1435,13 @@ Public Function EngIsReady() As Boolean
   Dim r As Integer = g_ready
   SpinLockRelease(ByRef g_lock)
   Return r = 1
+End Function
+
+Public Function EngIsBusy() As Boolean
+  SpinLockAcquire(ByRef g_lock)
+  Dim a As Integer = g_reqActive
+  SpinLockRelease(ByRef g_lock)
+  Return a <> 0
 End Function
 
 Public Function EngReadyCtx() As Long
