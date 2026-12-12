@@ -320,10 +320,14 @@ Private Function ReqObjectList(ByRef a As Arena, reqDoc As JsonDoc, valId As Int
   Dim pa As Arena
   Dim haveTemp As Integer = 0
   If JsonKindOf(ByRef reqDoc, valId) = 5 Then
-    ' a string: JSON-decode it
-    pa = ArenaCreate(262144)
+    ' a string: JSON-decode it. The temp arena is sized off the string:
+    ' JsonParse pre-allocates its node pool (n/2 nodes x ~72 bytes, about
+    ' 36x the text), so a fixed arena OOM-exits the server on a big list
+    ' (the runtime exits on an arena OOM).
+    Dim sRaw As Pointer = JsonAsString(ByRef reqDoc, valId, "")
+    pa = ArenaCreate(Long(StrLen(sRaw)) * 48 + 65536)
     haveTemp = 1
-    Dim sdoc As JsonDoc = JsonParse(ByRef pa, JsonAsString(ByRef reqDoc, valId, ""))
+    Dim sdoc As JsonDoc = JsonParse(ByRef pa, sRaw)
     If (Not sdoc.ok) Or (sdoc.root < 0) Then
       ArenaDestroy(ByRef pa)
       ReqFail(name & " must be a list of objects")
@@ -604,7 +608,12 @@ Private Function ReqArgsNode(ByRef a As Arena, reqDoc As JsonDoc, fnId As Intege
     If StrLen(stripped) = 0 Then
       Return JsonNewObject(ByRef g_reqNormDoc)
     End If
-    Dim pa As Arena = ArenaCreate(262144)
+    ' the temp arena is sized off the string: JsonParse pre-allocates its
+    ' node pool (~36x the text), so a fixed arena OOM-exits the server on
+    ' a big tool-call argument — real conversations carry multi-KiB
+    ' arguments in every request's history, and every request re-parses
+    ' them
+    Dim pa As Arena = ArenaCreate(Long(StrLen(stripped)) * 48 + 65536)
     Dim adoc As JsonDoc = JsonParse(ByRef pa, stripped)
     If adoc.ok And (adoc.root >= 0) Then
       Dim t As Integer = ReqTransplant(ByRef a, adoc, adoc.root, 0)

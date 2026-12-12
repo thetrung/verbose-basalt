@@ -627,3 +627,28 @@ Test "chat: the stop token emits no text"
   ArenaDestroy(ByRef a)
   TEnd()
 End Test
+
+Test "chat: big tool-call arguments in the history survive"
+  Assert TSetup() = 0
+  Dim a As Arena = ArenaCreate(4194304)
+  Dim out As ChatOut
+  ' A ~12 KiB tool-call argument on an assistant history message: JsonParse
+  ' pre-allocates its node pool (~36x the string) into the args temp arena.
+  ' The old fixed 256 KiB arena OOM-EXITED the whole server on exactly this
+  ' request shape — every real conversation carries multi-KiB arguments and
+  ' every request re-parses them.
+  Dim pad(12002) As Byte
+  Dim pi As Integer = 0
+  While pi < 12000 Do
+    pad(pi) = 49
+    pi = pi + 1
+  End While
+  pad(12000) = 0
+  Dim reqBuf(12600) As Byte
+  snprintf(reqBuf, 12600, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK 20,6,21\"}, {\"role\": \"assistant\", \"content\": \"\", \"tool_calls\": [{\"id\": \"c1\", \"type\": \"function\", \"function\": {\"name\": \"f\", \"arguments\": \"{\\\"pad\\\": \\\"%s\\\"}\"}}]}], \"max_tokens\": 10}", AddressOf(pad(0)))
+  Assert TRunChat(ByRef a, AddressOf(reqBuf(0)), ByRef out) = 0
+  Assert out.status = 200
+  Assert TFindStr(out.body, out.bodyLen, "\"content\": \"hello\"") >= 0
+  ArenaDestroy(ByRef a)
+  TEnd()
+End Test

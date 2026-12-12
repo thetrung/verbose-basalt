@@ -765,3 +765,32 @@ Test "qwen4 parser: dialect behaviors"
   Assert CQ4ParseCallCount() = 0
   ArenaDestroy(ByRef a)
 End Test
+
+Test "qwen4 parser: a reply longer than the default arena survives"
+  Dim a As Arena = ArenaCreate(4194304)
+  Dim toolsDoc As JsonDoc = JsonParse(ByRef a, "[{\"name\": \"f\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"string\"}}}}]")
+  Assert toolsDoc.ok
+  Dim toolsId As Integer = toolsDoc.root
+  ' 600 KiB of text: the reason+content buffers are each textLen+64 and the
+  ' fixed 1 MiB arena OOM-exited the process — the parser now grows its
+  ' arena off the reply before allocating
+  Dim bigLen As Integer = 600000
+  Dim big As Pointer = Malloc(bigLen + 1)
+  If IsNull(big) Then
+    ArenaDestroy(ByRef a)
+    Assert 0, "big alloc"
+  End If
+  Dim bi As Integer = 0
+  While bi < bigLen Do
+    big(bi) = 97
+    bi = bi + 1
+  End While
+  big(bigLen) = 0
+  CQ4ParseReset(0, toolsDoc, toolsId)
+  Assert CQ4ParseReply(big) = CQ4_OK
+  Assert Long(StrLen(CQ4ParseContent())) = Long(bigLen)
+  Assert CQ4ParseCallCount() = 0
+  CQ4ParseDestroy()
+  Free(big)
+  ArenaDestroy(ByRef a)
+End Test

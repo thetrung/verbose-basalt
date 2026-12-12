@@ -598,7 +598,10 @@ Private Function CQ4NormArgs(ByRef a As Arena, doc As JsonDoc, argsId As Integer
     If CQ4Len(stripped) = 0 Then
       Return CQ4_OK
     End If
-    Dim pa As Arena = ArenaCreate(262144)
+    ' the temp arena is sized off the string: JsonParse pre-allocates its
+    ' node pool (~36x the text), so a fixed arena OOM-exits the server on
+    ' a big argument
+    Dim pa As Arena = ArenaCreate(Long(StrLen(stripped)) * 48 + 65536)
     Dim adoc As JsonDoc = JsonParse(ByRef pa, stripped)
     If (Not adoc.ok) Or (adoc.root < 0) Then
       ArenaDestroy(ByRef pa)
@@ -1529,6 +1532,7 @@ Private Static CQ4P_ST_CALL As Integer = 2
 ' --- parse state ---
 Private Static g_q4pAlive As Integer = 0
 Private Static g_q4pArena As Arena
+Private Static g_q4pArenaCap As Long = 1048576
 Private Static g_q4pToolsDoc As JsonDoc
 Private Static g_q4pToolsId As Integer = -1
 Private Static g_q4pText As Pointer = 0
@@ -2597,6 +2601,7 @@ Public Sub CQ4ParseReset(thinking As Integer, toolsDoc As JsonDoc, toolsId As In
     ArenaDestroy(ByRef g_q4pArena)
     g_q4pAlive = 0
   End If
+  g_q4pArenaCap = 1048576
   g_q4pArena = ArenaCreate(1048576)
   g_q4pAlive = 1
   g_q4pToolsDoc = toolsDoc
@@ -2619,6 +2624,16 @@ Public Function CQ4ParseReply(text As Pointer) As Integer
     Return CQ4_ERR_RANGE
   End If
   g_q4Failed = 0
+  ' the reason/content buffers below are each textLen+64 and the mark
+  ' machinery allocates a few more textLen-sized blocks: a reply over
+  ' ~500 KiB would OOM the 1 MiB default arena — and the runtime exits on
+  ' an arena OOM — so grow the arena off the reply first
+  Dim q4Need As Long = Long(StrLen(text)) * 8 + 262144
+  If q4Need > g_q4pArenaCap Then
+    ArenaDestroy(ByRef g_q4pArena)
+    g_q4pArenaCap = q4Need
+    g_q4pArena = ArenaCreate(q4Need)
+  End If
   g_q4pText = text
   g_q4pLen = StrLen(text)
   g_q4pPos = 0
