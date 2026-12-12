@@ -3049,6 +3049,19 @@ Public Function CQ4StreamInReasoning() As Integer
   Return 0
 End Function
 
+' 1 when the parser holds bytes back (a cut inside a character, or an
+' opener whose name has not arrived): the stream is not at a clean point
+' (Python's parser.buf in the guard checks).
+Public Function CQ4StreamHeld() As Integer
+  If (g_q4sAlive = 0) Then
+    Return 0
+  End If
+  If (g_q4sBufLen > 0) Or (g_q4sTailN > 0) Then
+    Return 1
+  End If
+  Return 0
+End Function
+
 Public Function CQ4StreamReset(thinking As Integer, toolsDoc As JsonDoc, toolsId As Integer) As Integer
   CQ4ParseReset(thinking, toolsDoc, toolsId)
   g_q4Failed = 0

@@ -111,6 +111,79 @@ Private Static g_stOpts As EngGenOpts
 Private Static g_stPrompt As Pointer = 0
 Private Static g_stPromptLen As Long = 0
 
+' --- the thinking guards (GUARDS.md M1; python service.py run()'s loop
+' breakers): a thinking block that repeats one token, or completes fenced
+' code blocks past its cap, ends at the next clean point — the engine gets
+' STOP, the close tag is written, the reply finishes "length". The budget,
+' the reopen force and the continuation pass are later milestones. ---
+Private Static g_grLoopTokens As Long = 256    ' one token run this long ends the thinking (0: off)
+Private Static g_grMaxBlocks As Integer = 0    ' completed ``` blocks in the thinking end it (0: off)
+Private Static g_grRunId As Long = -1          ' the token the thinking is repeating
+Private Static g_grRunN As Long = 0            ' how many in a row
+Private Static g_grFences As Integer = 0       ' ``` fences counted across pieces
+Private Static g_grCarry(2) As Byte            ' the piece tail a fence may straddle
+Private Static g_grCarryN As Integer = 0
+Private Static g_grFired As Integer = 0        ' a guard ended the thinking this request
+Private Static g_grReason(96) As Byte          ' the log line's reason text
+Private Static g_grScan(2120) As Byte          ' carry + this piece's bytes, for the fence scan
+
+' The guard knobs from the config's model entry (main.vb; the text words
+' carry the numbers, null keeps the default: 256 loop tokens, 0 blocks).
+Public Sub ChatSetThinkingGuard(loopText As Pointer, blocksText As Pointer)
+  If Not IsNull(loopText) Then
+    Dim v As Long = ChatParseWordNum(loopText)
+    If v < 0 Then
+      v = 0
+    End If
+    g_grLoopTokens = v
+  End If
+  If Not IsNull(blocksText) Then
+    Dim b As Integer = Integer(ChatParseWordNum(blocksText))
+    If b < 0 Then
+      b = 0
+    End If
+    g_grMaxBlocks = b
+  End If
+End Sub
+
+' 1 when a guard fired (the HTTP layer's finish override reads it too).
+Public Function ChatStreamGuardFired() As Integer
+  Return g_grFired
+End Function
+
+' The log line python prints when a breaker ends the thinking: stdout, one
+' write, no buffering ("[server] thinking <reason>, ending it").
+Private Sub ChatGuardLog(reason As Pointer)
+  Dim line(160) As Byte
+  Dim pre As Pointer = "[server] thinking "
+  Dim post As Pointer = ", ending it"
+  Dim n As Long = 0
+  Dim i As Integer = 0
+  While pre(i) <> 0 Do
+    line(n) = pre(i)
+    n = n + 1
+    i = i + 1
+  End While
+  i = 0
+  While reason(i) <> 0 Do
+    line(n) = reason(i)
+    n = n + 1
+    i = i + 1
+  End While
+  i = 0
+  While post(i) <> 0 Do
+    line(n) = post(i)
+    n = n + 1
+    i = i + 1
+  End While
+  line(n) = 10
+  n = n + 1
+  Dim w As Long = write(1, AddressOf(line(0)), n)
+  If w < 0 Then
+    w = 0    ' a lost log line is not worth a retry
+  End If
+End Sub
+
 ' Start the request gate. Call once at startup, before any request thread.
 Public Sub ChatInit()
   If g_inited = 0 Then
@@ -1821,6 +1894,15 @@ Public Function ChatStreamBegin(ByRef a As Arena, reqDoc As JsonDoc, reqId As In
   End If
   TkDetokReset()
 
+  ' --- the guard state: fresh per request (the knobs survive; main.vb
+  ' set them once at startup) ---
+  g_grRunId = -1
+  g_grRunN = 0
+  g_grFences = 0
+  g_grCarryN = 0
+  g_grFired = 0
+  g_grReason(0) = 0
+
   ' --- 1. normalize ---
   Dim rc As Integer = ReqNormalize(ByRef a, reqDoc, reqId)
   Dim norm As ReqNorm = ReqResult()
@@ -2049,13 +2131,13 @@ Private Function ChatStreamDrainRing() As Integer
             newRg = 64
           End If
           newRg = newRg * 2
-          Dim nrb As Pointer = Malloc(Long(newRg) * 2 * Long(8))
+          Dim nrb As Pointer = Malloc(Long(newRg) * 3 * Long(8))
           If IsNull(nrb) Then
             SpinLockRelease(ByRef g_stLock)
             Return -1
           End If
           Dim ri As Long = 0
-          While ri < Long(g_thinkRgN) * 2 Do
+          While ri < Long(g_thinkRgN) * 3 Do
             PtrWrite(PtrAdd(nrb, ri * Long(8)), Long, PtrRead(PtrAdd(g_thinkRgs, ri * Long(8)), Long))
             ri = ri + 1
           End While
@@ -2065,11 +2147,14 @@ Private Function ChatStreamDrainRing() As Integer
           g_thinkRgs = nrb
           g_thinkRgCap = newRg
         End If
-        PtrWrite(PtrAdd(g_thinkRgs, Long(g_thinkRgN) * 2 * Long(8)), Long, g_stFeedLen)
+        ' the range rides (start, len, id): the guard's run counter needs
+        ' the id beside its bytes (GUARDS.md M1)
+        PtrWrite(PtrAdd(g_thinkRgs, Long(g_thinkRgN) * 3 * Long(8)), Long, g_stFeedLen)
+        PtrWrite(PtrAdd(g_thinkRgs, (Long(g_thinkRgN) * 3 + 2) * Long(8)), Long, id)
         If TkDetokPush(id, g_stTextBuf, ByRef pos, tcap) <> 0 Then
           fail = 1
         Else
-          PtrWrite(PtrAdd(g_thinkRgs, (Long(g_thinkRgN) * 2 + 1) * Long(8)), Long, Long(pos - pos0))
+          PtrWrite(PtrAdd(g_thinkRgs, (Long(g_thinkRgN) * 3 + 1) * Long(8)), Long, Long(pos - pos0))
           g_thinkRgN = g_thinkRgN + 1
           If pos > pos0 Then
             Dim k As Integer = pos0
@@ -2096,18 +2181,144 @@ End Function
 ' count is taken per id and the feeds happen between the counts. Feeding a
 ' tick's bytes id by id is the same parser trajectory as one combined feed
 ' (the cut-invariance contract); the events queue up until serialization.
+' The thinking guards ride here too (GUARDS.md M1): python's per-token
+' order is the run counter before the feed, the fence scan and the fire
+' checks after it, all inside the same id-by-id loop.
 Private Function ChatStreamFeedRanges() As Integer
   Dim i As Integer = 0
-  While i < g_thinkRgN Do
-    Dim st As Long = PtrRead(PtrAdd(g_thinkRgs, Long(i) * 2 * Long(8)), Long)
-    Dim ln As Integer = Integer(PtrRead(PtrAdd(g_thinkRgs, (Long(i) * 2 + 1) * Long(8)), Long))
+  While (i < g_thinkRgN) And (g_grFired = 0) Do
+    Dim st As Long = PtrRead(PtrAdd(g_thinkRgs, Long(i) * 3 * Long(8)), Long)
+    Dim ln As Integer = Integer(PtrRead(PtrAdd(g_thinkRgs, (Long(i) * 3 + 1) * Long(8)), Long))
+    Dim rid As Long = PtrRead(PtrAdd(g_thinkRgs, (Long(i) * 3 + 2) * Long(8)), Long)
+    ' the state before the feed counts the token and its repeated run
     If CQ4StreamInReasoning() = 1 Then
       g_thinkN = g_thinkN + 1
+      If rid = g_grRunId Then
+        g_grRunN = g_grRunN + 1
+      Else
+        g_grRunN = 1
+      End If
+      g_grRunId = rid
+    Else
+      g_grRunN = 0
     End If
     If CQ4StreamFeed(PtrAdd(g_stFeedBuf, st), ln, 0) <> CQ4_OK Then
       g_thinkRgN = 0
       g_stFeedLen = 0
       Return -1
+    End If
+    ' after the feed: the fence count (a ``` may straddle pieces) and the
+    ' two loop breakers — service.py's think_stagnated + thinking_loop_tokens
+    Dim stagnated As Integer = 0
+    Dim half As Integer = 0
+    If CQ4StreamInReasoning() <> 1 Then
+      g_grFences = 0
+      g_grCarryN = 0
+    Else
+      If (g_grMaxBlocks > 0) And (ln > 0) Then
+        Dim scanN As Integer = 0
+        Dim ci As Integer = 0
+        While ci < g_grCarryN Do
+          g_grScan(scanN) = g_grCarry(ci)
+          scanN = scanN + 1
+          ci = ci + 1
+        End While
+        Dim bi As Integer = 0
+        While bi < ln Do
+          g_grScan(scanN) = g_stFeedBuf(st + Long(bi))
+          scanN = scanN + 1
+          bi = bi + 1
+        End While
+        Dim posF As Integer = 0
+        Dim lastF As Integer = -1
+        While (posF + 2) < scanN Do
+          If (g_grScan(posF) = 96) And (g_grScan(posF + 1) = 96) And (g_grScan(posF + 2) = 96) Then
+            g_grFences = g_grFences + 1
+            lastF = posF + 2
+            posF = posF + 3
+          Else
+            posF = posF + 1
+          End If
+        End While
+        If lastF >= 0 Then
+          ' the remainder after the last fence (the whole scan when no
+          ' fence was found) — python recomputes the carry on every scan
+          Dim remN As Integer = scanN - lastF - 1
+          Dim remStart As Integer = lastF + 1
+          If lastF < 0 Then
+            remN = scanN
+            remStart = 0
+          End If
+          If (remN > 0) And (g_grScan(scanN - 1) = 96) Then
+            g_grCarryN = 2
+            If remN < 2 Then
+              g_grCarryN = remN
+            End If
+            Dim k2 As Integer = 0
+            While k2 < g_grCarryN Do
+              g_grCarry(k2) = g_grScan(remStart + remN - g_grCarryN + k2)
+              k2 = k2 + 1
+            End While
+          Else
+            g_grCarryN = 0
+          End If
+        End If
+        half = g_grFences / 2
+        If (g_grFences Mod 2) = 0 And (half >= g_grMaxBlocks) Then
+          stagnated = 1
+        End If
+      End If
+      ' fire: the run threshold or the fence cap — python's condition, at a
+      ' clean point only (no held parser bytes, no pending detok bytes)
+      Dim wantFire As Integer = 0
+      If (g_grLoopTokens > 0) And (g_grRunN >= g_grLoopTokens) Then
+        wantFire = 1
+      End If
+      If stagnated = 1 Then
+        wantFire = 1
+      End If
+      If (wantFire = 1) And (CQ4StreamHeld() = 0) And (TkDetokPending() = 0) Then
+        g_grFired = 1
+        g_grFences = 0
+        g_grCarryN = 0
+        ' the reason text, then python's log line on stdout
+        Dim rp As Long = 0
+        If stagnated = 1 Then
+          Dim rc1 As Pointer = "completed "
+          rp = ChatCopy(AddressOf(g_grReason(0)), rp, rc1, Long(StrLen(rc1)))
+          rp = ChatPutNum(AddressOf(g_grReason(0)), rp, Long(half))
+          Dim rc2 As Pointer = " code blocks"
+          rp = ChatCopy(AddressOf(g_grReason(0)), rp, rc2, Long(StrLen(rc2)))
+        Else
+          Dim rc3 As Pointer = "repeated one token "
+          rp = ChatCopy(AddressOf(g_grReason(0)), rp, rc3, Long(StrLen(rc3)))
+          rp = ChatPutNum(AddressOf(g_grReason(0)), rp, g_grRunN)
+          Dim rc4 As Pointer = " times"
+          rp = ChatCopy(AddressOf(g_grReason(0)), rp, rc4, Long(StrLen(rc4)))
+        End If
+        g_grReason(rp) = 0
+        ChatGuardLog(AddressOf(g_grReason(0)))
+        EngStopRequest()
+        ' drop what was not fed: the ring's remaining ids (the engine's last
+        ' tokens before the STOP land but are never read — python breaks out
+        ' of the token loop and closes), this tick's ranges and feed bytes
+        SpinLockAcquire(ByRef g_stLock)
+        g_stIdsHead = 0
+        g_stIdsN = 0
+        SpinLockRelease(ByRef g_stLock)
+        g_thinkRgN = 0
+        g_stFeedLen = 0
+        ' write the think-close so the parser leaves the thinking (python's
+        ' extra for the looped wrap: the close tag alone)
+        Dim mb As Pointer = TkMarkBytes(TK_SLOT_THINK_CLOSE)
+        If Not IsNull(mb) Then
+          Dim frc As Integer = CQ4StreamFeed(mb, 4, 0)
+          If frc <> CQ4_OK Then
+            frc = 0   ' the close could not be written; the stop stands
+          End If
+        End If
+        Break
+      End If
     End If
     i = i + 1
   End While
@@ -2117,24 +2328,30 @@ Private Function ChatStreamFeedRanges() As Integer
 End Function
 
 Public Function ChatStreamPump() As Integer
-  If ChatStreamDrainRing() <> 0 Then
-    Return -1
-  End If
-  If ChatStreamFeedRanges() <> 0 Then
-    Return -1
+  If g_grFired = 0 Then
+    If ChatStreamDrainRing() <> 0 Then
+      Return -1
+    End If
+    If ChatStreamFeedRanges() <> 0 Then
+      Return -1
+    End If
   End If
   Return ChatStreamSerialize()
 End Function
 
 ' The end of generation: flush the detok, feed with final=1, then the finish
 ' chunk, the usage-only chunk when asked, and [DONE]. -1: unreadable reply.
+' A fired guard has already dropped the ring and written the close tag: the
+' reply finishes "length" on what was streamed (python's no-room wrap).
 Public Function ChatStreamFinal() As Integer
   ' the last tokens may not have been pumped yet: drain the ring first
-  If ChatStreamDrainRing() <> 0 Then
-    Return -1
-  End If
-  If ChatStreamFeedRanges() <> 0 Then
-    Return -1
+  If g_grFired = 0 Then
+    If ChatStreamDrainRing() <> 0 Then
+      Return -1
+    End If
+    If ChatStreamFeedRanges() <> 0 Then
+      Return -1
+    End If
   End If
   Dim oldPos As Integer = Integer(g_stTextLen)
   If (g_stTextLen + 8) > g_stTextCap Then
@@ -2190,11 +2407,17 @@ Public Function ChatStreamFinal() As Integer
   ChatStreamSerialize()
 
   ' finish_reason (api/openai.py): tool_calls when calls completed and the
-  ' engine said stop; length on the engine's length; else stop
+  ' engine said stop; length on the engine's length; else stop. A fired
+  ' guard reports length: the reply was cut, not completed (python's
+  ' no-room wrap keeps "length" the same way).
   Dim nCalls As Integer = CQ4ParseCallCount()
   Dim finishWord As Pointer = "stop"
-  If Not IsNull(g_doneFinish) Then
-    finishWord = g_doneFinish
+  If g_grFired = 1 Then
+    finishWord = "length"
+  Else
+    If Not IsNull(g_doneFinish) Then
+      finishWord = g_doneFinish
+    End If
   End If
   Dim finish As Pointer = "stop"
   If (nCalls > 0) And StrEq(finishWord, "stop") Then

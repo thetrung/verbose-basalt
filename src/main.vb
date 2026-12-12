@@ -534,6 +534,26 @@ Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integ
   ' --- 6. serve ---
   ChatSetModel(alias)
   ChatInit()
+  ' the thinking-guard knobs from the config's model entry (the server-option
+  ' words config.vb stores; python: --thinking-loop-tokens default 256,
+  ' --thinking-max-codeblocks default 0 — GUARDS.md)
+  Dim grLoopText As Pointer = 0
+  Dim grBlocksText As Pointer = 0
+  Dim swc As Integer = CfgServerOptionCount()
+  Dim swi As Integer = 0
+  While swi < swc Do
+    Dim sw As Pointer = CfgServerOptionWord(swi)
+    If (swi + 1) < swc Then
+      If StrEq(sw, "--thinking-loop-tokens") Then
+        grLoopText = CfgServerOptionWord(swi + 1)
+      End If
+      If StrEq(sw, "--thinking-max-codeblocks") Then
+        grBlocksText = CfgServerOptionWord(swi + 1)
+      End If
+    End If
+    swi = swi + 1
+  End While
+  ChatSetThinkingGuard(grLoopText, grBlocksText)
   Dim tv(16) As Byte
   g_serveCreated = time(AddressOf(tv(0)))
   g_serveAlias = alias

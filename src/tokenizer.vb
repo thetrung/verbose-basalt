@@ -309,6 +309,25 @@ Public Function TkControlId(slot As Integer) As Integer
   Return Integer(g_tkIdTab(slot))
 End Function
 
+' The 4 mark bytes the detokenizer writes for control slot s (the mark the
+' reply parser splits on), null when the slot carries no mark. Slots 0..3
+' are the four marks; 4..5 (im_end, end_of_text) have none.
+Public Function TkMarkBytes(slot As Integer) As Pointer
+  If (slot < 0) Or (slot > 3) Then
+    Return 0
+  End If
+  Return PtrAdd(AddressOf(g_tkMarkTab(0)), Integer(slot * 4))
+End Function
+
+' 1 when the detokenizer holds an incomplete byte sequence (Python's
+' Detokenizer.pending()): the stream is not at a clean point.
+Public Function TkDetokPending() As Integer
+  If g_dtPendN > 0 Then
+    Return 1
+  End If
+  Return 0
+End Function
+
 ' =============================================================================
 ' token bytes (GPT-2 alphabet inverted)
 ' =============================================================================
