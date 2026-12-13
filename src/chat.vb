@@ -17,8 +17,9 @@
 '   (+ penalty_last_n) and seed. The wide-path keys (tfs, typical, top_a,
 '   xtc, dynatemp, smoothing, relaxed_drafting, think_temp) are P1. Doubles
 '   format as up-to-12-decimal fixed point; Python sends repr().
-' - Server sampling defaults and the config MODEL_OPTIONS merge are P0.6;
-'   M2 reads the request only.
+' - Server sampling defaults (P0.6): the config's model entry's sampling
+'   keys merge under each request — request wins, a greedy request (temp 0)
+'   drops the defaults' penalties (python service.py with_defaults).
 ' - finish_reason: "tool_calls" when the reply completed at least one call
 '   and the engine said "stop"; "length" on the engine's "length"; else
 '   "stop" (api/openai.py finish_reason).
@@ -136,6 +137,16 @@ Private Static g_grBudget As Long = 0          ' this request's resolved budget 
 Private Static g_grAnswerRoom As Long = -2     ' the answer reserve: -2 auto, -1 none, >= 0 fixed
 Private Static g_grErrBuf(96) As Byte          ' a budget-field error's message
 
+' --- the server's sampling defaults (P0.6; python service.py
+' with_defaults). The config's model entry's sampling keys, one slot per
+' key in the merge order: 0 temperature, 1 top_p, 2 top_k, 3 min_p,
+' 4 presence_penalty, 5 frequency_penalty, 6 repetition_penalty,
+' 7 penalty_last_n, 8 seed. set[i] = 1 when the entry sets the key;
+' val[i] carries the number (the int keys hold whole numbers). main.vb
+' pushes them here; ChatSamplingWords lets a request's own field win. ---
+Private Static g_sampSet(9) As Integer
+Private Static g_sampVal(9) As Double
+
 ' --- M3: the wrap continuation (GUARDS.md). A fired guard with a held
 ' handle and room for the answer CLOSES the thinking and CONTINUES the
 ' reply (python's wrap): the pass's seg ids plus the written extra ids ride
@@ -216,6 +227,32 @@ Public Sub ChatSetAnswerRoom(text As Pointer)
     v = 0
   End If
   g_grAnswerRoom = v
+End Sub
+
+' One server sampling default (P0.6; main.vb pushes the config's model
+' entry). key is the merge-order index (0 temperature, 1 top_p, 2 top_k,
+' 3 min_p, 4 presence_penalty, 5 frequency_penalty, 6 repetition_penalty,
+' 7 penalty_last_n, 8 seed); v is the number. Out-of-range keys are
+' ignored. Quirk: a default is only ever set, never cleared here — a
+' second CfgLoad in one process would stack on the first (the serve path
+' loads once).
+Public Sub ChatSetSampDefault(key As Integer, v As Double)
+  If (key >= 0) And (key < 9) Then
+    g_sampSet(key) = 1
+    g_sampVal(key) = v
+  End If
+End Sub
+
+' Clear every server sampling default (P0.6). The serve path loads the
+' config once and never clears; the test harness resets between cases so
+' one test's defaults do not ride the next test's requests.
+Public Sub ChatClearSampDefaults()
+  Dim i As Integer = 0
+  While i < 9 Do
+    g_sampSet(i) = 0
+    g_sampVal(i) = 0.0
+    i = i + 1
+  End While
 End Sub
 
 ' python's answer_reserve: the tokens of a thinking reply's cap kept for
@@ -802,66 +839,98 @@ Private Function ChatAppendWord(ByRef a As Arena, cur As Pointer, key As Pointer
   Return cur & " " & key & "=" & val
 End Function
 
-' The request's sampling words: " temperature=0.7 top_p=0.9 ..." (each with
-' a leading space, Python's order) or 0 when the request names none.
-' Values are sent as given (the engine validates its own flags).
+' The effective sampling value for one key: the request's field when it
+' names a number, else the server default (when set and not greedy-
+' dropped). dropIt = 1 skips the default (the request's temperature is 0
+' and the key is one of python's GREEDY_DROPS). Returns 1 with v (double)
+' and i (the integral value) filled, 0 when neither names the key.
+' Quirk: an int key whose default is not whole (top_k 2.5) fails the
+' caller's Double(i)=v check and is dropped, as python's range check would
+' refuse at load.
+Private Function ChatSampEffVal(reqDoc As JsonDoc, reqId As Integer, field As Pointer, key As Integer, dropIt As Integer, ByRef v As Double, ByRef i As Long) As Integer
+  If ChatNumOf(reqDoc, JsonGet(ByRef reqDoc, reqId, field), ByRef v, ByRef i) = 1 Then
+    Return 1
+  End If
+  If (dropIt = 0) And (g_sampSet(key) = 1) Then
+    v = g_sampVal(key)
+    i = Long(v)
+    Return 1
+  End If
+  Return 0
+End Function
+
+' The sampling words: " temperature=0.7 top_p=0.9 ..." (each with a
+' leading space, Python's order) or 0 when nothing is set. The request's
+' fields win over the server defaults (python service.py with_defaults:
+' {**defaults, **req_values}); a request that sets temperature 0 drops
+' the defaults' penalties (GREEDY_DROPS), its own staying. Values are
+' sent as given (the engine validates its own flags).
 Private Function ChatSamplingWords(ByRef a As Arena, reqDoc As JsonDoc, reqId As Integer) As Pointer
   Dim words As Pointer = 0
   Dim v As Double = 0.0
   Dim i As Long = 0
 
-  ' temperature: only when > 0 (0 is greedy, as an absent one)
+  ' the request's temperature == 0 (greedy): the server's default penalties
+  ' are dropped (python GREEDY_DROPS); the request's own penalties stay
+  Dim greedy As Integer = 0
   If ChatNumOf(reqDoc, JsonGet(ByRef reqDoc, reqId, "temperature"), ByRef v, ByRef i) = 1 Then
+    If v = 0.0 Then
+      greedy = 1
+    End If
+  End If
+
+  ' temperature: only when > 0 (0 is greedy, as an absent one)
+  If ChatSampEffVal(reqDoc, reqId, "temperature", 0, 0, ByRef v, ByRef i) = 1 Then
     If v > 0.0 Then
       words = ChatAppendWord(ByRef a, words, "temperature", ChatFmtDouble(ByRef a, v))
     End If
   End If
   ' top_p
-  If ChatNumOf(reqDoc, JsonGet(ByRef reqDoc, reqId, "top_p"), ByRef v, ByRef i) = 1 Then
+  If ChatSampEffVal(reqDoc, reqId, "top_p", 1, 0, ByRef v, ByRef i) = 1 Then
     words = ChatAppendWord(ByRef a, words, "top_p", ChatFmtDouble(ByRef a, v))
   End If
   ' top_k: a whole number
-  If ChatNumOf(reqDoc, JsonGet(ByRef reqDoc, reqId, "top_k"), ByRef v, ByRef i) = 1 Then
+  If ChatSampEffVal(reqDoc, reqId, "top_k", 2, 0, ByRef v, ByRef i) = 1 Then
     If Double(i) = v Then
       words = ChatAppendWord(ByRef a, words, "top_k", ChatLongStr(ByRef a, i))
     End If
   End If
   ' min_p
-  If ChatNumOf(reqDoc, JsonGet(ByRef reqDoc, reqId, "min_p"), ByRef v, ByRef i) = 1 Then
+  If ChatSampEffVal(reqDoc, reqId, "min_p", 3, 0, ByRef v, ByRef i) = 1 Then
     words = ChatAppendWord(ByRef a, words, "min_p", ChatFmtDouble(ByRef a, v))
   End If
   ' the penalties: repetition != 1, frequency != 0, presence != 0
   Dim rpOn As Integer = 0
   Dim pfOn As Integer = 0
   Dim ppOn As Integer = 0
-  If ChatNumOf(reqDoc, JsonGet(ByRef reqDoc, reqId, "repetition_penalty"), ByRef v, ByRef i) = 1 Then
+  If ChatSampEffVal(reqDoc, reqId, "repetition_penalty", 6, greedy, ByRef v, ByRef i) = 1 Then
     If v <> 1.0 Then
       rpOn = 1
       words = ChatAppendWord(ByRef a, words, "penalty_repeat", ChatFmtDouble(ByRef a, v))
     End If
   End If
-  If ChatNumOf(reqDoc, JsonGet(ByRef reqDoc, reqId, "frequency_penalty"), ByRef v, ByRef i) = 1 Then
+  If ChatSampEffVal(reqDoc, reqId, "frequency_penalty", 5, greedy, ByRef v, ByRef i) = 1 Then
     If v <> 0.0 Then
       pfOn = 1
       words = ChatAppendWord(ByRef a, words, "penalty_freq", ChatFmtDouble(ByRef a, v))
     End If
   End If
-  If ChatNumOf(reqDoc, JsonGet(ByRef reqDoc, reqId, "presence_penalty"), ByRef v, ByRef i) = 1 Then
+  If ChatSampEffVal(reqDoc, reqId, "presence_penalty", 4, greedy, ByRef v, ByRef i) = 1 Then
     If v <> 0.0 Then
       ppOn = 1
       words = ChatAppendWord(ByRef a, words, "penalty_present", ChatFmtDouble(ByRef a, v))
     End If
   End If
-  ' the penalty window: the request's, else llama.cpp's default (64)
+  ' the penalty window: the effective value, else llama.cpp's default (64)
   If (rpOn = 1) Or (pfOn = 1) Or (ppOn = 1) Then
-    If ChatNumOf(reqDoc, JsonGet(ByRef reqDoc, reqId, "penalty_last_n"), ByRef v, ByRef i) = 1 Then
+    If ChatSampEffVal(reqDoc, reqId, "penalty_last_n", 7, greedy, ByRef v, ByRef i) = 1 Then
       words = ChatAppendWord(ByRef a, words, "penalty_last_n", ChatLongStr(ByRef a, i))
     Else
       words = ChatAppendWord(ByRef a, words, "penalty_last_n", "64")
     End If
   End If
   ' seed: a whole number
-  If ChatNumOf(reqDoc, JsonGet(ByRef reqDoc, reqId, "seed"), ByRef v, ByRef i) = 1 Then
+  If ChatSampEffVal(reqDoc, reqId, "seed", 8, 0, ByRef v, ByRef i) = 1 Then
     If Double(i) = v Then
       words = ChatAppendWord(ByRef a, words, "seed", ChatLongStr(ByRef a, i))
     End If

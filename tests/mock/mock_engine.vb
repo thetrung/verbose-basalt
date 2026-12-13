@@ -397,6 +397,8 @@ Private Static g_gentPlain As Pointer = 0       ' the raw plain word or 0
 Private Static g_gentCut As Pointer = 0         ' the raw cut word or 0
 Private Static g_gentPlainBuf(256) As Byte
 Private Static g_gentCutBuf(256) As Byte
+Private Static g_gentSamBuf(512) As Byte        ' the sampling words, comma-separated
+Private Static g_gentSamLen As Long = 0
 
 ' Split the GENT line into its facts. line is NUL-terminated.
 Private Sub MockParseGent(line As Pointer)
@@ -405,6 +407,8 @@ Private Sub MockParseGent(line As Pointer)
   g_gentClip = 0
   g_gentOptN = 0
   g_gentSamN = 0
+  g_gentSamLen = 0
+  g_gentSamBuf(0) = 0
   g_gentPlain = 0
   g_gentCut = 0
   ' walk space-separated tokens
@@ -441,6 +445,20 @@ Private Sub MockParseGent(line As Pointer)
               End If
               If isSpan = 0 Then
                 g_gentSamN = g_gentSamN + 1
+                ' accumulate the word (comma-separated) for the echo
+                If (g_gentSamLen + tlen + 1) < 512 Then
+                  If g_gentSamLen > 0 Then
+                    g_gentSamBuf(g_gentSamLen) = 44   ' comma
+                    g_gentSamLen = g_gentSamLen + 1
+                  End If
+                  Dim wi As Long = 0
+                  While wi < tlen Do
+                    g_gentSamBuf(g_gentSamLen + wi) = line(tokStart + wi)
+                    wi = wi + 1
+                  End While
+                  g_gentSamLen = g_gentSamLen + tlen
+                  g_gentSamBuf(g_gentSamLen) = 0
+                End If
               End If
             End If
           Else
@@ -628,7 +646,7 @@ Private Sub MockEchoGent()
   If (IsNull(envE)) Or (envE(0) = 0) Then
     Return
   End If
-  Dim buf(512) As Byte
+  Dim buf(1200) As Byte
   Dim pos As Long = 0
   pos = MockPutStr(AddressOf(buf(0)), pos, "INFO gent_maxnew=")
   pos = MockPutNum(AddressOf(buf(0)), pos, g_gentMaxNew)
@@ -648,6 +666,10 @@ Private Sub MockEchoGent()
   pos = pos + 1
   pos = MockPutStr(AddressOf(buf(0)), pos, "gent_sam=")
   pos = MockPutNum(AddressOf(buf(0)), pos, Long(g_gentSamN))
+  buf(pos) = 32
+  pos = pos + 1
+  pos = MockPutStr(AddressOf(buf(0)), pos, "gent_samw=")
+  pos = MockPutStr(AddressOf(buf(0)), pos, AddressOf(g_gentSamBuf(0)))
   If Not IsNull(g_gentPlain) Then
     buf(pos) = 32
     pos = pos + 1

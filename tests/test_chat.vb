@@ -380,6 +380,43 @@ Test "chat: sampling words and the clip word on the wire"
   Assert UnsetEnv("MOCK_OVERFLOW_ABOVE")
 End Test
 
+Test "chat: server sampling defaults merge (P0.6)"
+  Assert SetEnv("MOCK_ECHO_GENT", "1", True)
+  Assert SetEnv("MOCK_OVERFLOW_ABOVE", "1000000", True)
+  Assert TSetup() = 0
+  Dim a As Arena = ArenaCreate(4194304)
+  Dim out As ChatOut
+  ' a clean slate: a request that names no sampling rides no words
+  ChatClearSampDefaults()
+  Assert TRunChat(ByRef a, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK 21\"}], \"max_tokens\": 10}", ByRef out) = 0
+  Assert out.status = 200
+  Assert strcmp(EngInfoGet("gent_samw"), "") = 0
+  ' the config's defaults: repetition 1.01 + the 512-token window
+  ChatSetSampDefault(6, 1.01)
+  ChatSetSampDefault(7, 512.0)
+  ' a request that names none takes the defaults
+  Assert TRunChat(ByRef a, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK 21\"}], \"max_tokens\": 10}", ByRef out) = 0
+  Assert out.status = 200
+  Assert strcmp(EngInfoGet("gent_samw"), "penalty_repeat=1.01,penalty_last_n=512") = 0
+  ' the request's own repetition wins over the default's
+  Assert TRunChat(ByRef a, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK 21\"}], \"max_tokens\": 10, \"repetition_penalty\": 1.5}", ByRef out) = 0
+  Assert out.status = 200
+  Assert strcmp(EngInfoGet("gent_samw"), "penalty_repeat=1.5,penalty_last_n=512") = 0
+  ' a greedy request (temperature 0) drops the defaults' penalties
+  Assert TRunChat(ByRef a, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK 21\"}], \"max_tokens\": 10, \"temperature\": 0}", ByRef out) = 0
+  Assert out.status = 200
+  Assert strcmp(EngInfoGet("gent_samw"), "") = 0
+  ' a greedy request keeps its own penalty, on the default window
+  Assert TRunChat(ByRef a, "{\"messages\": [{\"role\": \"user\", \"content\": \"MOCKTOK 21\"}], \"max_tokens\": 10, \"temperature\": 0, \"repetition_penalty\": 1.2}", ByRef out) = 0
+  Assert out.status = 200
+  Assert strcmp(EngInfoGet("gent_samw"), "penalty_repeat=1.2,penalty_last_n=64") = 0
+  ArenaDestroy(ByRef a)
+  TEnd()
+  ChatClearSampDefaults()
+  Assert UnsetEnv("MOCK_ECHO_GENT")
+  Assert UnsetEnv("MOCK_OVERFLOW_ABOVE")
+End Test
+
 ' =============================================================================
 ' HTTP e2e through verbose-http
 ' =============================================================================

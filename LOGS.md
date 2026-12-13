@@ -180,6 +180,18 @@ GUARDS.md is the authoritative thinking-guard port plan.
 - Suite: 10/10 ×3 green at e89336b. Binary rebuilt on verbose-lang
   v0.16.0 compiler.
 
+## P0.6 server sampling-merge (2026-12-14 01:23 UTC+7)
+
+- [x] vb serve now applies the config's model-entry sampling defaults
+  (temperature, top-p, top-k, min-p, the three penalties, penalty-last-n,
+  seed) under each request: request wins, a greedy request (temp 0) drops
+  the defaults' penalties (python service.py with_defaults / GREEDY_DROPS),
+  penalty_last_n rides the effective penalties else 64. config.vb stores
+  them typed + accessors; main.vb pushes into chat.vb; ChatSamplingWords
+  merges. Mock echoes the sampling words (gent_samw) so the merge is
+  asserted on the wire. Suite 10/10 ×3 green. NOT yet live: the running
+  :8080 vb serve is the pre-merge binary — a restart picks it up.
+
 ## Open items
 
 - vb production re-swap gate: P1 parity (parking, sleep/wake, slots,

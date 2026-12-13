@@ -268,6 +268,28 @@ Test "config: unwired model options land in server-option words"
   Assert StrEq(CfgServerOptionWord(3), "3")
 End Test
 
+Test "config: sampling defaults land in typed storage (P0.6)"
+  TSetup()
+  TWriteCfg("samp.json", "{ \"version\": 2, \"models\": [{ \"model\": \"m.basalt\", \"temperature\": 0.5, \"repetition-penalty\": 1.25, \"penalty-last-n\": 512, \"top-k\": 40 }] }")
+  Assert CfgLoad(TPath("samp.json")) = CFG_OK
+  ' the entry's sampling keys are stored typed (0 temperature, 2 top-k,
+  ' 6 repetition-penalty, 7 penalty-last-n)
+  Assert CfgSampDefaultSet(0) = 1
+  Assert CfgSampDefaultVal(0) = 0.5
+  Assert CfgSampDefaultSet(2) = 1
+  Assert CfgSampDefaultVal(2) = 40.0
+  Assert CfgSampDefaultSet(6) = 1
+  Assert CfgSampDefaultVal(6) = 1.25
+  Assert CfgSampDefaultSet(7) = 1
+  Assert CfgSampDefaultVal(7) = 512.0
+  ' a key the entry leaves out reads as unset
+  Assert CfgSampDefaultSet(1) = 0
+  Assert CfgSampDefaultSet(8) = 0
+  ' out-of-range keys read as unset, never trap
+  Assert CfgSampDefaultSet(-1) = 0
+  Assert CfgSampDefaultSet(9) = 0
+End Test
+
 Test "config: missing file and bad JSON"
   TSetup()
   Assert CfgLoad("/tmp/vb_cfg_test/nope.json") = CFG_ERR_READ

@@ -590,6 +590,15 @@ Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integ
   ChatSetThinkingGuard(grLoopText, grBlocksText)
   ChatSetThinkingBudget(grBudgetText)
   ChatSetAnswerRoom(grRoomText)
+  ' the server's sampling defaults (P0.6): the config's model entry, pushed
+  ' into chat.vb for the per-request merge (python service.py with_defaults)
+  Dim sampK As Integer = 0
+  While sampK < 9 Do
+    If CfgSampDefaultSet(sampK) = 1 Then
+      ChatSetSampDefault(sampK, CfgSampDefaultVal(sampK))
+    End If
+    sampK = sampK + 1
+  End While
   g_serveCreated = TimeNow()
   g_serveAlias = alias
 

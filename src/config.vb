@@ -107,6 +107,14 @@ Private Static g_srvWordCnt As Integer = 0
 Private Static g_srvPool(4096) As Byte
 Private Static g_srvCursor As Integer = 0
 
+' the model entry's sampling defaults (P0.6), one slot per key in the
+' merge order: 0 temperature, 1 top-p, 2 top-k, 3 min-p, 4 presence-
+' penalty, 5 frequency-penalty, 6 repetition-penalty, 7 penalty-last-n,
+' 8 seed. set[i] = 1 when the entry sets the key; val[i] the number (the
+' int keys hold whole numbers). main.vb pushes these into chat.vb.
+Private Static g_sampSet(9) As Integer
+Private Static g_sampVal(9) As Double
+
 ' scratch
 Private Static g_joinBuf(256) As Byte            ' gpu list join
 Private Static g_flagNameBuf(128) As Byte        ' "--" + name
@@ -193,6 +201,25 @@ Public Function CfgServerOptionWord(j As Integer) As Pointer
     Return 0
   End If
   Return g_srvWords(j)
+End Function
+
+' The model entry's sampling default for key k (P0.6): 1 when the entry
+' sets it, else 0. k is the merge-order index (0 temperature ... 8 seed);
+' out of range reads as unset.
+Public Function CfgSampDefaultSet(k As Integer) As Integer
+  If (k < 0) Or (k >= 9) Then
+    Return 0
+  End If
+  Return g_sampSet(k)
+End Function
+
+' The model entry's sampling default value for key k (P0.6). Out of range
+' or unset reads as 0.0.
+Public Function CfgSampDefaultVal(k As Integer) As Double
+  If (k < 0) Or (k >= 9) Then
+    Return 0.0
+  End If
+  Return g_sampVal(k)
 End Function
 
 ' =============================================================================
@@ -610,6 +637,66 @@ Private Function CfgAppendOptWords(i As Integer, flag As Pointer, valId As Integ
   Return CfgAppendEngWords(i, flag, valId, doc, ByRef a)
 End Function
 
+' The sampling-default slot of a model-entry key (P0.6): 0 temperature,
+' 1 top-p, 2 top-k, 3 min-p, 4 presence-penalty, 5 frequency-penalty,
+' 6 repetition-penalty, 7 penalty-last-n, 8 seed; -1 when the key is not
+' a sampling key.
+Private Function CfgSampKeyIndex(name As Pointer) As Integer
+  If StrEq(name, "temperature") Then
+    Return 0
+  Else
+    If StrEq(name, "top-p") Then
+      Return 1
+    Else
+      If StrEq(name, "top-k") Then
+        Return 2
+      Else
+        If StrEq(name, "min-p") Then
+          Return 3
+        Else
+          If StrEq(name, "presence-penalty") Then
+            Return 4
+          Else
+            If StrEq(name, "frequency-penalty") Then
+              Return 5
+            Else
+              If StrEq(name, "repetition-penalty") Then
+                Return 6
+              Else
+                If StrEq(name, "penalty-last-n") Then
+                  Return 7
+                Else
+                  If StrEq(name, "seed") Then
+                    Return 8
+                  End If
+                End If
+              End If
+            End If
+          End If
+        End If
+      End If
+    End If
+  End If
+  Return -1
+End Function
+
+' Record one sampling default (P0.6) from the model entry's JSON value.
+' Only numbers are stored (a bool/array is left to CfgAppendSrvWords,
+' which refuses a list); an int key keeps its whole number as a double.
+' Quirk: no range check here — python's SAMPLING_KEYS would refuse an
+' out-of-range value at load, vb sends what the entry gives.
+Private Sub CfgStoreSampDefault(k As Integer, valId As Integer, doc As JsonDoc)
+  If JsonIsInt(ByRef doc, valId) Then
+    g_sampSet(k) = 1
+    g_sampVal(k) = Double(JsonAsLong(ByRef doc, valId, 0))
+  Else
+    If JsonIsFloat(ByRef doc, valId) Then
+      g_sampSet(k) = 1
+      g_sampVal(k) = JsonAsDouble(ByRef doc, valId, 0.0)
+    End If
+  End If
+End Sub
+
 ' Append a server-option word pair (MODEL_OPTIONS not wired into argv):
 ' bool true -> [flag], false -> []; scalar -> [flag, text].
 Private Function CfgAppendSrvWords(flag As Pointer, valId As Integer, doc As JsonDoc, ByRef a As Arena) As Integer
@@ -658,6 +745,12 @@ Public Function CfgLoad(path As Pointer) As Integer
   i = 0
   While i < 8 Do
     g_cfgWordCnt(i) = 0
+    i = i + 1
+  End While
+  i = 0
+  While i < 9 Do
+    g_sampSet(i) = 0
+    g_sampVal(i) = 0.0
     i = i + 1
   End While
 
@@ -1037,6 +1130,12 @@ Private Function CfgParseDoc(path As Pointer, ByRef a As Arena, src As Pointer) 
                   g_mKvPoolId = vid
                   g_mKvPoolSet = 1
                 Else
+                  ' P0.6: a sampling key also lands in typed storage for the
+                  ' per-request merge (it still rides the server-option words)
+                  Dim sk As Integer = CfgSampKeyIndex(nname)
+                  If sk >= 0 Then
+                    CfgStoreSampDefault(sk, vid, doc)
+                  End If
                   ' not wired into argv in P0.3: store as a server option
                   Dim fl As Pointer = CfgMakeFlag(nname)
                   Dim rcS As Integer = CfgAppendSrvWords(fl, vid, doc, ByRef a)
