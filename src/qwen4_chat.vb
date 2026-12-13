@@ -1703,6 +1703,14 @@ Private Function CQ4PBlank(text As Pointer, from As Integer, to As Integer) As B
 End Function
 
 Private Function CQ4PCopyN(src As Pointer, n As Integer) As Pointer
+  ' QUIRK (2026-12-13 arena-OOM incident): the IsNull backstop below is
+  ' dead code — VerBose's runtime exits on arena OOM instead of returning
+  ' null — so check the remaining capacity FIRST and fail the request
+  ' gracefully; one degenerate reply must not take the whole server down.
+  If ArenaRemaining(ByRef g_q4pArena) < Long(n) + 1 Then
+    CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+    Return 0
+  End If
   Dim buf As Pointer = ArenaAllocBytes(ByRef g_q4pArena, n + 1)
   If IsNull(buf) Then
     CQ4Fail(CQ4_ERR_RANGE, "out of memory")
@@ -2076,6 +2084,13 @@ End Sub
 
 ' Marks back as the tags they are (the server's _event_text).
 Private Function CQ4PUnmark(src As Pointer, srclen As Integer) As Pointer
+  ' QUIRK (2026-12-13): guard before the alloc — the runtime exits on
+  ' arena OOM, so the IsNull backstop is dead code; fail the request
+  ' instead (full note in CQ4PCopyN).
+  If ArenaRemaining(ByRef g_q4pArena) < (Long(srclen) * 3) + 16 Then
+    CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+    Return 0
+  End If
   Dim buf As Pointer = ArenaAllocBytes(ByRef g_q4pArena, (srclen * 3) + 16)
   If IsNull(buf) Then
     CQ4Fail(CQ4_ERR_RANGE, "out of memory")
@@ -2543,6 +2558,14 @@ Private Function CQ4PparseToolCall(body As Pointer, bodyLen As Integer, schemaId
     ' concat = rest + "\n" + </tool_call>
     Dim oldOff As Integer = restOff
     Dim curLen As Integer = sl - restOff
+    ' QUIRK (2026-12-13): capacity guard before the alloc — the runtime
+    ' exits on arena OOM, IsNull is a dead backstop (full note in
+    ' CQ4PCopyN).
+    If ArenaRemaining(ByRef g_q4pArena) < Long(curLen) + 14 Then
+      g_q4pArgCount = argBase
+      CQ4Fail(CQ4_ERR_RANGE, "out of memory")
+      Return -1
+    End If
     Dim concat As Pointer = ArenaAllocBytes(ByRef g_q4pArena, curLen + 14)
     If IsNull(concat) Then
       g_q4pArgCount = argBase
@@ -2634,8 +2657,15 @@ Public Function CQ4ParseReply(text As Pointer) As Integer
   ' the reason/content buffers below are each textLen+64 and the mark
   ' machinery allocates a few more textLen-sized blocks: a reply over
   ' ~500 KiB would OOM the 1 MiB default arena — and the runtime exits on
-  ' an arena OOM — so grow the arena off the reply first
-  Dim q4Need As Long = Long(StrLen(text)) * 8 + 262144
+  ' an arena OOM — so grow the arena off the reply first.
+  ' QUIRK (2026-12-13 incident): x8+256K was calibrated on normal prose;
+  ' a degenerate 300 s reply (benchmark task abc338_f, 131072-token cap)
+  ' overflowed it and the runtime's exit took the whole server down.
+  ' x16+512K plus the ArenaRemaining guards in CQ4PCopyN / CQ4PUnmark /
+  ' CQ4PparseToolCall turn that failure mode into a failed request.
+  ' Residual exposure: std JsonParse internals allocate unguarded — the
+  ' margin covers realistic tool-argument JSON until TryArenaAlloc lands.
+  Dim q4Need As Long = Long(StrLen(text)) * 16 + 524288
   If q4Need > g_q4pArenaCap Then
     ArenaDestroy(ByRef g_q4pArena)
     g_q4pArenaCap = q4Need
