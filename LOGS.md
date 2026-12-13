@@ -158,17 +158,18 @@ GUARDS.md is the authoritative thinking-guard port plan.
   basalt_config d52b4d0e9 gitea; opencode.json limit 524288/262144,
   hot-reloaded via config.updated). Penalty KEPT everywhere —
   orthogonal to context size. 512K sits entirely inside the safe zone.
-- [ ] PENDING: the running python process still has ctx=1048576 loaded;
-  the 512K restart (first attempt died with the session cgroup) is
-  re-armed — ~60-90 s of :8080 downtime when it fires.
+- [x] 512K APPLIED: restart fired 22:51:43, healthy again 22:52:26 with
+  max_context 524288 verified on /health. (The first attempt had NOT
+  died — a mid-restart check misread it; the idempotent second arm
+  confirmed "already 524288" and no-oped at 22:56.)
 
 ## Current state (2026-12-13 23:10)
 
 - Production :8080 = PYTHON serve (rollback ~21:00 after the arena
   crash), engine v0.7.3 via uv, kv nvfp4, penalties active (journal
   startup line: rep=1.01 penalty_last_n=512), budget 32768, spec=8,
-  ~125-135 t/s. Config files say 524288; the RUNNING process still
-  serves 1048576 until the pending restart applies 512K.
+  ~125-135 t/s. Running process also at 524288 (restart applied
+  22:52:26) — config files and live server fully synced on 512K.
 - vb = STANDBY, now carrying the arena fix (e89336b) verified live
   twice. swap.sh / rollback.sh in ~/.config/verbose-basalt/. Bundle
   repacked 2026-12-13 (zstd -19, 458 MB) + filebrowser /models/ synced
@@ -199,7 +200,6 @@ GUARDS.md is the authoritative thinking-guard port plan.
   hypothesis: "something hidden inside the model auto-triggers it" —
   GGUF header inspection (chat template / EOS / embedded general.sampling
   defaults) interrupted by the restart window; resume next.
-- Apply 512K to the RUNNING process: pending restart (see night section).
 - Docs + wiki resync (verbose-lang TODO); verbose-http + ecosystem
   repos std/syntax refactor.
 - Style-level lint pass idea (parser accepts-but-suspect findings).
