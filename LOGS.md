@@ -210,8 +210,15 @@ GUARDS.md is the authoritative thinking-guard port plan.
 - Loop-disease investigation: 300 s answer-phase loops survive the
   rep-penalty (abc338_f, abc328_e; abc343_e slow-miss 255 s). User
   hypothesis: "something hidden inside the model auto-triggers it" —
-  GGUF header inspection (chat template / EOS / embedded general.sampling
-  defaults) interrupted by the restart window; resume next.
+  GGUF header inspection done 2026-12-14 (Qwen4-35B-A3B-NVFP4.basalt):
+  the header carries general.sampling.temp=1.0, top_p=0.95,
+  top_k=20 — the model's documented thinking-mode defaults (identical
+  to the GSQ-RCO GGUF header), applied per-request via
+  serve/engine/modelfile.py sampling_defaults(); no chat_template in
+  the header (chat protocol qwen4, applied by the server), EOS is the
+  standard <|eot|> (248046). No hidden or non-standard sampling
+  defaults found — the loop is not triggered by embedded model
+  defaults. Next: loop-pattern detection guards + 550K+ stress retest.
 - Docs + wiki resync (verbose-lang TODO); verbose-http + ecosystem
   repos std/syntax refactor.
 - Style-level lint pass idea (parser accepts-but-suspect findings).
