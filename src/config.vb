@@ -361,7 +361,7 @@ Private Function CfgIsApiKey(key As Pointer) As Boolean
   Return (buf(0) = 97) And (buf(1) = 112) And (buf(2) = 105) And (buf(3) = 107) And (buf(4) = 101) And (buf(5) = 121)
 End Function
 
-Private Static g_modelOpts(28) As Pointer
+Private Static g_modelOpts(29) As Pointer
 Private Static g_modelOptsInit As Integer = 0
 
 Private Sub CfgInitModelOpts()
@@ -394,6 +394,7 @@ Private Sub CfgInitModelOpts()
     g_modelOpts(25) = "penalty-last-n"
     g_modelOpts(26) = "seed"
     g_modelOpts(27) = "video-max-tokens"
+    g_modelOpts(28) = "thinking-loop-block"
     g_modelOptsInit = 1
   End If
 End Sub
@@ -405,7 +406,7 @@ End Function
 Private Function CfgIsModelOption(name As Pointer) As Boolean
   CfgInitModelOpts()
   Dim i As Integer = 0
-  While i < 28 Do
+  While i < 29 Do
     If StrEq(name, g_modelOpts(i)) Then
       Return True
     End If

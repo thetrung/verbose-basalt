@@ -137,6 +137,20 @@ Private Static g_grBudget As Long = 0          ' this request's resolved budget 
 Private Static g_grAnswerRoom As Long = -2     ' the answer reserve: -2 auto, -1 none, >= 0 fixed
 Private Static g_grErrBuf(96) As Byte          ' a budget-field error's message
 
+' --- the content-aware loop detector (GUARDS.md M5; a verbose-basalt addition,
+' no python counterpart): the run breaker only sees ONE token repeated, so a
+' phrase spiral ("OK, outputting now. Here goes." over and over) resets it and
+' only the budget catches it — after burning the whole budget. This watches the
+' token stream itself: a ring of the last ids, and when the block of the last
+' g_lpBlock ids repeats an earlier block g_lpMin times over, the reply is stuck
+' in a loop. It fires in BOTH phases — in the thinking it wraps like the other
+' breakers (the model answers), in the answer (no thinking left to close) it
+' stops the generation. g_lpBlock 0 = off. ---
+Private Static g_lpBlock As Long = 16           ' the repeating block's length in ids (0: off)
+Private Static g_lpMin As Long = 2              ' earlier repeats needed to fire (block seen g_lpMin+1 times)
+Private Static g_lpWin(512) As Long             ' the ring of the last ids (logical pos k at k mod 512)
+Private Static g_lpCount As Long = 0            ' ids pushed this request (monotonic; the ring index)
+
 ' --- the server's sampling defaults (P0.6; python service.py
 ' with_defaults). The config's model entry's sampling keys, one slot per
 ' key in the merge order: 0 temperature, 1 top_p, 2 top_k, 3 min_p,
@@ -227,6 +241,21 @@ Public Sub ChatSetAnswerRoom(text As Pointer)
     v = 0
   End If
   g_grAnswerRoom = v
+End Sub
+
+' The content-aware loop detector's block length (GUARDS.md M5): the number of
+' ids a repeated block must span before it counts as a loop (0: off). Null
+' keeps the default (16); a negative reads as off. The repeat count (g_lpMin)
+' is fixed at 2 — the block must be seen three times over.
+Public Sub ChatSetLoopBlock(text As Pointer)
+  If IsNull(text) Then
+    Return
+  End If
+  Dim v As Long = ChatParseWordNum(text)
+  If v < 0 Then
+    v = 0
+  End If
+  g_lpBlock = v
 End Sub
 
 ' One server sampling default (P0.6; main.vb pushes the config's model
@@ -516,6 +545,84 @@ Private Sub ChatGuardFire(reason As Pointer, isBudget As Integer)
       End If
     End If
   End If
+End Sub
+
+' --- the content-aware loop detector (GUARDS.md M5) ---
+
+' Push one id onto the detector's ring. The ring keeps the last 512 ids; the
+' logical position k (0 = oldest kept) lives at k mod 512, g_lpCount counting
+' every id pushed this request so the most recent sits at (g_lpCount-1) mod 512.
+Private Sub ChatLoopPush(rid As Long)
+  g_lpWin(Integer(g_lpCount Mod 512)) = rid
+  g_lpCount = g_lpCount + 1
+End Sub
+
+' How many earlier blocks in the ring equal the block of the last g_lpBlock
+' ids. An earlier block sits s ids back (s >= 1); it matches when all g_lpBlock
+' ids line up. The scan stops at g_lpMin matches (the fire threshold) — a
+' spiral reaches it in a few hundred ids, ordinary text never does. 0 when the
+' detector is off or the ring holds less than two blocks.
+Private Function ChatLoopRepeat() As Long
+  If g_lpBlock < 2 Then
+    Return 0
+  End If
+  Dim avail As Long = g_lpCount
+  If avail > 512 Then
+    avail = 512
+  End If
+  Dim L As Long = g_lpBlock
+  If avail < (2 * L) Then
+    Return 0
+  End If
+  Dim matches As Long = 0
+  Dim s As Long = 1
+  While (s + L) <= avail Do
+    Dim m As Integer = 1
+    Dim j As Long = 0
+    While j < L Do
+      Dim cur As Integer = Integer((g_lpCount - 1 - j) Mod 512)
+      Dim old As Integer = Integer((g_lpCount - 1 - (s + j)) Mod 512)
+      If g_lpWin(cur) <> g_lpWin(old) Then
+        m = 0
+        Break
+      End If
+      j = j + 1
+    End While
+    If m = 1 Then
+      matches = matches + 1
+      If matches >= g_lpMin Then
+        Break
+      End If
+    End If
+    s = s + 1
+  End While
+  Return matches
+End Function
+
+' The answer phase's loop stop (GUARDS.md M5): the model is repeating a block
+' in its answer and there is no thinking left to close. Stop the engine, drop
+' the undrained ring (the engine's last tokens before the STOP are never read,
+' the ChatGuardFire shape), and end the stream at "length" — the reply was cut,
+' not completed. Python has no counterpart (its answer phase is unguarded).
+Private Sub ChatAnswerLoopStop()
+  g_grFired = 1
+  g_grPassStopped = 1
+  EngStopRequest()
+  SpinLockAcquire(ByRef g_stLock)
+  g_stIdsHead = 0
+  g_stIdsN = 0
+  SpinLockRelease(ByRef g_stLock)
+  g_thinkRgN = 0
+  g_stFeedLen = 0
+  g_stEndedOnFire = 1
+  Dim bp As Long = 0
+  Dim bc1 As Pointer = "answer repeated a "
+  bp = ChatCopy(AddressOf(g_grReason(0)), bp, bc1, Long(StrLen(bc1)))
+  bp = ChatPutNum(AddressOf(g_grReason(0)), bp, g_lpBlock)
+  Dim bc2 As Pointer = "-token block, stopping"
+  bp = ChatCopy(AddressOf(g_grReason(0)), bp, bc2, Long(StrLen(bc2)))
+  g_grReason(bp) = 0
+  ChatLogLine(AddressOf(g_grReason(0)))
 End Sub
 
 ' Resolve this request's thinking budget (python service.py reasoning_budget
@@ -2440,6 +2547,7 @@ Public Function ChatStreamBegin(ByRef a As Arena, reqDoc As JsonDoc, reqId As In
   g_grThought = 0
   g_grBudget = 0
   g_grReason(0) = 0
+  g_lpCount = 0
   ' --- the M3 wrap state ---
   g_stHandle = 0
   g_stGenN = 0
@@ -2641,6 +2749,10 @@ Public Function ChatStreamRun(pumpCb As FuncPtr(arg As Pointer) As Integer, pump
   ' wraps and the next GEN #handle pass continues from the held prompt
   ' plus everything written so far (python: prompt = prompt + seg + extra)
   While True Do
+    ' the loop detector watches one generation segment at a time (M5): a new
+    ' pass (a wrap's continuation, or the answer after a natural close) starts
+    ' a fresh ring, so the previous segment's tokens never count against it
+    g_lpCount = 0
     Dim io As EngIdOpts
     io.maxNew = g_stOpts.maxNew - g_stGenN
     If io.maxNew < 1 Then
@@ -2984,6 +3096,8 @@ Private Function ChatStreamFeedRanges() As Integer
     Dim st As Long = PtrRead(PtrAdd(g_thinkRgs, Long(i) * 3 * Long(8)), Long)
     Dim ln As Integer = Integer(PtrRead(PtrAdd(g_thinkRgs, (Long(i) * 3 + 1) * Long(8)), Long))
     Dim rid As Long = PtrRead(PtrAdd(g_thinkRgs, (Long(i) * 3 + 2) * Long(8)), Long)
+    ' the content-aware detector watches every id, in both phases (M5)
+    ChatLoopPush(rid)
     ' the state before the feed counts the token and its repeated run
     If CQ4StreamInReasoning() = 1 Then
       g_thinkN = g_thinkN + 1
@@ -3101,6 +3215,29 @@ Private Function ChatStreamFeedRanges() As Integer
           ' the fire builds its own log line (the wrap shape names the
           ' wrap-up; the circuit shape the ending)
           ChatGuardFire(0, 1)
+          Break
+        End If
+      End If
+    End If
+    ' the content-aware loop detector (GUARDS.md M5): both phases — a repeated
+    ' block ends the thinking (the wrap, like the other breakers) or, in the
+    ' answer (no thinking left to close), stops the generation. At a clean
+    ' point only, like the breakers above.
+    If (g_lpBlock > 0) And (g_grPassStopped = 0) Then
+      Dim repN As Long = ChatLoopRepeat()
+      If (repN >= g_lpMin) And (CQ4StreamHeld() = 0) And (TkDetokPending() = 0) Then
+        If CQ4StreamInReasoning() = 1 Then
+          Dim lrp As Long = 0
+          Dim lp1 As Pointer = "repeated a "
+          lrp = ChatCopy(AddressOf(g_grReason(0)), lrp, lp1, Long(StrLen(lp1)))
+          lrp = ChatPutNum(AddressOf(g_grReason(0)), lrp, g_lpBlock)
+          Dim lp2 As Pointer = "-token block"
+          lrp = ChatCopy(AddressOf(g_grReason(0)), lrp, lp2, Long(StrLen(lp2)))
+          g_grReason(lrp) = 0
+          ChatGuardFire(AddressOf(g_grReason(0)), 0)
+          Break
+        Else
+          ChatAnswerLoopStop()
           Break
         End If
       End If

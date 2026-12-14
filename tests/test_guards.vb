@@ -97,6 +97,10 @@ Private Function TSetup() As Integer
     Return -1
   End If
   ChatInit()
+  ' the loop detector (M5) is a new cross-cutting knob: baseline it OFF so the
+  ' pre-existing tests (which script artificial repetition) are untouched — the
+  ' detector's own tests enable it with ChatSetLoopBlock
+  ChatSetLoopBlock("0")
   ' the mock echoes the GEN-id wire (M3 assertions read it back)
   SetEnv("MOCK_ECHO_GENT", "1", True)
   Dim argv(2) As Pointer
@@ -770,5 +774,144 @@ Test "guards: the answer-room knob moves the budget cap"
   Assert cH > cH2
   Free(sseH2)
   ArenaDestroy(ByRef aH)
+  TEnd()
+End Test
+Test "guards: a repeated block in the thinking wraps and the reply continues"
+  Assert TSetup() = 0
+  ' the run/codeblock guards and the budget off; the loop detector on with a
+  ' 4-id block. The script is the block [f,a,5,the] eight times over (32 ids):
+  ' the detector fires once the block has been seen three times (the 12th id)
+  ' — the thinking wraps and the continuation pass (MOCKTOK2) answers
+  ChatSetThinkingGuard("0", "0")
+  ChatSetThinkingBudget("0")
+  ChatSetLoopBlock("4")
+  Dim seqL(64) As Long
+  Dim liL As Integer = 0
+  Dim repL As Integer = 0
+  While repL < 8 Do
+    seqL(liL) = 17
+    seqL(liL + 1) = 18
+    seqL(liL + 2) = 19
+    seqL(liL + 3) = 20
+    liL = liL + 4
+    repL = repL + 1
+  End While
+  Dim seqLc(4) As Long
+  seqLc(0) = 20
+  seqLc(1) = 21
+  Dim aL As Arena = ArenaCreate(4194304)
+  Dim sseL As Pointer = 0
+  Assert TSRunStreamPump(ByRef aL, TBuildReqC(AddressOf(seqL(0)), 32, AddressOf(seqLc(0)), 2, 0), ByRef sseL) = 0
+  Dim slL As Long = Long(StrLen(sseL))
+  ' the thinking streamed, then the detector cut it: the continuation answered,
+  ' so the stream finishes on the engine's "stop" — nowhere near the full 32
+  Assert TFindStr(sseL, slL, "\"reasoning_content\": \"f\"") >= 0
+  Assert TFindStr(sseL, slL, "\"content\": \"the\"") >= 0
+  Assert TFindStr(sseL, slL, "\"finish_reason\": \"stop\"") >= 0
+  Assert TFindStr(sseL, slL, "data: [DONE]") >= 0
+  Dim cL As Long = TCompletionNum(sseL, slL)
+  Assert cL >= 1
+  Assert cL < 32
+  Free(sseL)
+  ArenaDestroy(ByRef aL)
+  TEnd()
+End Test
+Test "guards: a repeated block in the answer stops the stream at length"
+  Assert TSetup() = 0
+  ' the detector on with a 4-id block; the script closes the thinking first
+  ' ("the" then </think>), then repeats the block eight times: the detector
+  ' fires in the answer phase — a clean stop, no wrap, the stream ends at
+  ' "length" on what was streamed
+  ChatSetThinkingGuard("0", "0")
+  ChatSetThinkingBudget("0")
+  ChatSetLoopBlock("4")
+  Dim seqA(64) As Long
+  seqA(0) = 20
+  seqA(1) = 6
+  Dim aiA As Integer = 0
+  Dim repA As Integer = 0
+  While repA < 8 Do
+    seqA(2 + aiA) = 17
+    seqA(2 + aiA + 1) = 18
+    seqA(2 + aiA + 2) = 19
+    seqA(2 + aiA + 3) = 20
+    aiA = aiA + 4
+    repA = repA + 1
+  End While
+  Dim aA As Arena = ArenaCreate(4194304)
+  Dim sseA As Pointer = 0
+  Assert TSRunStreamPump(ByRef aA, TBuildReq(AddressOf(seqA(0)), 34), ByRef sseA) = 0
+  Dim slA As Long = Long(StrLen(sseA))
+  ' the thinking ran ("the"), the answer started, then the detector cut it:
+  ' the stream ends at "length" (the clean stop), not "stop"
+  Assert TFindStr(sseA, slA, "\"reasoning_content\": \"the\"") >= 0
+  Assert TFindStr(sseA, slA, "\"content\": \"f\"") >= 0
+  Assert TFindStr(sseA, slA, "\"finish_reason\": \"length\"") >= 0
+  Assert TFindStr(sseA, slA, "data: [DONE]") >= 0
+  Dim cA As Long = TCompletionNum(sseA, slA)
+  Assert cA >= 1
+  Assert cA < 34
+  Free(sseA)
+  ArenaDestroy(ByRef aA)
+  TEnd()
+End Test
+Test "guards: the loop detector off means a repeated block is not cut"
+  Assert TSetup() = 0
+  ' the same 32-id repeating block with the detector off (and the other guards
+  ' off): nothing cuts it — the full script streams and the engine finishes
+  ChatSetThinkingGuard("0", "0")
+  ChatSetThinkingBudget("0")
+  ChatSetLoopBlock("0")
+  Dim seqO(64) As Long
+  Dim liO As Integer = 0
+  Dim repO As Integer = 0
+  While repO < 8 Do
+    seqO(liO) = 17
+    seqO(liO + 1) = 18
+    seqO(liO + 2) = 19
+    seqO(liO + 3) = 20
+    liO = liO + 4
+    repO = repO + 1
+  End While
+  Dim aO As Arena = ArenaCreate(4194304)
+  Dim sseO As Pointer = 0
+  Assert TSRunStreamPump(ByRef aO, TBuildReq(AddressOf(seqO(0)), 32), ByRef sseO) = 0
+  Dim slO As Long = Long(StrLen(sseO))
+  Assert TFindStr(sseO, slO, "\"finish_reason\": \"stop\"") >= 0
+  Dim cO As Long = TCompletionNum(sseO, slO)
+  Assert cO = 32
+  Free(sseO)
+  ArenaDestroy(ByRef aO)
+  TEnd()
+End Test
+Test "guards: the loop detector leaves a non-repeating reply alone"
+  Assert TSetup() = 0
+  ' the detector on with a 4-id block, but the reply never repeats a block:
+  ' twelve distinct ids stream whole and the engine finishes
+  ChatSetThinkingGuard("0", "0")
+  ChatSetThinkingBudget("0")
+  ChatSetLoopBlock("4")
+  Dim seqN(64) As Long
+  seqN(0) = 0
+  seqN(1) = 1
+  seqN(2) = 2
+  seqN(3) = 3
+  seqN(4) = 4
+  seqN(5) = 17
+  seqN(6) = 18
+  seqN(7) = 19
+  seqN(8) = 20
+  seqN(9) = 21
+  seqN(10) = 25
+  seqN(11) = 26
+  Dim aN As Arena = ArenaCreate(4194304)
+  Dim sseN As Pointer = 0
+  Assert TSRunStreamPump(ByRef aN, TBuildReq(AddressOf(seqN(0)), 12), ByRef sseN) = 0
+  Dim slN As Long = Long(StrLen(sseN))
+  Assert TFindStr(sseN, slN, "\"finish_reason\": \"stop\"") >= 0
+  Dim cN As Long = TCompletionNum(sseN, slN)
+  Assert cN = 12
+  Free(sseN)
+  ArenaDestroy(ByRef aN)
   TEnd()
 End Test

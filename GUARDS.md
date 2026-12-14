@@ -249,12 +249,38 @@ missing is the guard state, the clean-point APIs, the config knobs, and
       vs auto over a cap of 40), the CLI validation; guards 12/12, full
       suite 10/10 three consecutive runs.
 
+- **M5 — the content-aware loop detector (a verbose-basalt addition; python
+  has NO phrase-level counterpart — its "ngram" hits are the engine KV-cache
+  table).** The run breaker only sees ONE token repeated, so a phrase spiral
+  ("OK, outputting now. Here goes." over and over) resets it and only the
+  budget catches it — after burning the whole budget. M5 watches the token
+  stream itself: a ring of the last 512 ids (g_lpWin, logical position k at
+  k mod 512, g_lpCount counting every id pushed this request) and, after each
+  fed id, a backward block self-match — how many earlier blocks equal the
+  block of the last g_lpBlock ids. At g_lpMin (2) earlier repeats — the block
+  seen three times over — at a clean point (no held parser bytes, no pending
+  detok bytes), the reply is stuck in a loop. It runs in BOTH phases (the
+  existing breakers only run while the parser is in reasoning): in the
+  thinking it fires the M3 wrap (ChatGuardFire — the model answers); in the
+  answer (no thinking left to close) ChatAnswerLoopStop stops the engine,
+  drops the undrained ring and ends the stream at "length" (python's answer
+  phase is unguarded — this is the addition). The ring is per generation
+  segment: a new pass (a wrap's continuation, or the answer after a natural
+  close) starts a fresh ring, so the previous segment's tokens never count
+  against it. The knob: thinking-loop-block (the repeating block's length in
+  ids, default 16, 0 = off) + the CLI --thinking-loop-block N; the repeat
+  count (g_lpMin) is fixed at 2 for now. ChatSetLoopBlock sets it. Tests: the
+  thinking wrap and the answer stop (a 4-id block scripted three times over),
+  off means not cut, a non-repeating reply left alone; guards 16/16, full
+  suite 10/10 three consecutive runs.
+
 ## Config surface (python parity)
 
 | key (model entry)                | default | milestone |
 |----------------------------------|---------|-----------|
 | thinking-loop-tokens             | 256     | M1        |
 | thinking-max-codeblocks          | 0 (off)| M1        |
+| thinking-loop-block              | 16      | M5        |
 | reasoning-budget-tokens          | 0 (none)| M4        |
 | answer-room                      | auto    | M4        |
 | force-call-on-reopen (CLI only)  | off     | M4 (accepted, inert: qwen4) |

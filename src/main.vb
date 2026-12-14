@@ -54,6 +54,7 @@ Private Static g_cliLoopText As Pointer = 0
 Private Static g_cliBlocksText As Pointer = 0
 Private Static g_cliBudgetText As Pointer = 0
 Private Static g_cliRoomText As Pointer = 0
+Private Static g_cliLoopBlockText As Pointer = 0
 Private Static g_cliForceCall As Integer = 0
 
 ' --- the streaming request's pump side (the gate holds one chat request) ---
@@ -555,6 +556,7 @@ Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integ
   Dim grBlocksText As Pointer = 0
   Dim grBudgetText As Pointer = 0
   Dim grRoomText As Pointer = 0
+  Dim grLoopBlockText As Pointer = 0
   Dim swc As Integer = CfgServerOptionCount()
   Dim swi As Integer = 0
   While swi < swc Do
@@ -572,6 +574,9 @@ Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integ
       If StrEq(sw, "--answer-room") Then
         grRoomText = CfgServerOptionWord(swi + 1)
       End If
+      If StrEq(sw, "--thinking-loop-block") Then
+        grLoopBlockText = CfgServerOptionWord(swi + 1)
+      End If
     End If
     swi = swi + 1
   End While
@@ -587,9 +592,13 @@ Private Function ServeMain(configPath As Pointer, engineBin As Pointer) As Integ
   If Not IsNull(g_cliRoomText) Then
     grRoomText = g_cliRoomText
   End If
+  If Not IsNull(g_cliLoopBlockText) Then
+    grLoopBlockText = g_cliLoopBlockText
+  End If
   ChatSetThinkingGuard(grLoopText, grBlocksText)
   ChatSetThinkingBudget(grBudgetText)
   ChatSetAnswerRoom(grRoomText)
+  ChatSetLoopBlock(grLoopBlockText)
   ' the server's sampling defaults (P0.6): the config's model entry, pushed
   ' into chat.vb for the per-request merge (python service.py with_defaults)
   Dim sampK As Integer = 0
@@ -652,6 +661,8 @@ Private Sub PrintUsage()
   Printf("entry; python's server options):\n")
   Printf("  --thinking-loop-tokens N     one token repeated this often ends the thinking (0: never)\n")
   Printf("  --thinking-max-codeblocks N  N fenced blocks in the thinking end it (0: off)\n")
+  Printf("  --thinking-loop-block N      a block of N ids repeated 3x ends the reply — thinking\n")
+  Printf("                               wraps, the answer stops (0: off; default 16)\n")
   Printf("  --reasoning-budget-tokens N  the thinking's default budget (0: none)\n")
   Printf("  --answer-room auto|N         tokens kept for the answer (auto: a quarter, min 512,\n")
   Printf("                               at most half; 0: none)\n")
@@ -698,7 +709,7 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
         End If
         engineBin = argv(i)
       Else
-        If (StrEq(argv(i), "--thinking-loop-tokens")) Or (StrEq(argv(i), "--thinking-max-codeblocks")) Or (StrEq(argv(i), "--reasoning-budget-tokens")) Then
+        If (StrEq(argv(i), "--thinking-loop-tokens")) Or (StrEq(argv(i), "--thinking-max-codeblocks")) Or (StrEq(argv(i), "--reasoning-budget-tokens")) Or (StrEq(argv(i), "--thinking-loop-block")) Then
           i = i + 1
           If i >= argc Then
             Printf("verbose-basalt: %s needs a whole number >= 0\n", argv(i - 1))
@@ -716,6 +727,9 @@ Public Function main(argc As Integer, argv() As Pointer) As Integer
           End If
           If StrEq(argv(i - 1), "--reasoning-budget-tokens") Then
             g_cliBudgetText = argv(i)
+          End If
+          If StrEq(argv(i - 1), "--thinking-loop-block") Then
+            g_cliLoopBlockText = argv(i)
           End If
         Else
           If StrEq(argv(i), "--answer-room") Then
