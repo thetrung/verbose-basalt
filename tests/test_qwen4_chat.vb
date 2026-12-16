@@ -778,7 +778,7 @@ Test "qwen4 parser: a reply longer than the default arena survives"
   Dim big As Pointer = Malloc(bigLen + 1)
   If IsNull(big) Then
     ArenaDestroy(ByRef a)
-    Assert 0, "big alloc"
+    Assert False, "big alloc"
   End If
   Dim bi As Integer = 0
   While bi < bigLen Do

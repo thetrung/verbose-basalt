@@ -727,7 +727,7 @@ Test "chat: conversations past the old 256-message cap are served"
   Dim req As Pointer = TBuildBigRequest(300)
   If IsNull(req) Then
     ArenaDestroy(ByRef a)
-    Assert 0, "req alloc"
+    Assert False, "req alloc"
   End If
   Assert TRunChat(ByRef a, req, ByRef out) = 0
   Assert out.status = 200
