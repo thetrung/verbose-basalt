@@ -58,7 +58,7 @@ End Function
 ' parse the entry table. 0 = ok, else a PK_ERR_* code.
 Public Function PkOpen(path As Pointer) As Integer
   If Not IsNull(g_pkFp) Then
-    fclose(g_pkFp)
+    Fclose(g_pkFp)
     g_pkFp = 0
   End If
   g_pkCount = 0
@@ -70,9 +70,9 @@ Public Function PkOpen(path As Pointer) As Integer
   If IsNull(fp) Then
     Return PK_ERR_OPEN
   End If
-  Dim nread As Long = fread(AddressOf(g_pkHdr(0)), 1, 65536, fp)
+  Dim nread As Long = Fread(AddressOf(g_pkHdr(0)), 1, 65536, fp)
   If nread < 64 Then
-    fclose(fp)
+    Fclose(fp)
     Return PK_ERR_TABLE
   End If
   ' magic "BASALTMF"
@@ -89,7 +89,7 @@ Public Function PkOpen(path As Pointer) As Integer
   While i < 8 Do
     Dim hc As Integer = g_pkHdr(i)
     If hc <> pat(i) Then
-      fclose(fp)
+      Fclose(fp)
       Return PK_ERR_MAGIC
     End If
     i = i + 1
@@ -97,18 +97,18 @@ Public Function PkOpen(path As Pointer) As Integer
   ' version
   Dim version As Long = PkU32(AddressOf(g_pkHdr(0)), 8)
   If version <> Long(PK_VERSION) Then
-    fclose(fp)
+    Fclose(fp)
     Return PK_ERR_VERSION
   End If
   Dim nSec As Long = PkU32(AddressOf(g_pkHdr(0)), 12)
   g_pkFileBytes = PkU64(AddressOf(g_pkHdr(0)), 16)
   If (nSec < 0) Or (nSec > Long(PK_MAX_SECTIONS)) Then
-    fclose(fp)
+    Fclose(fp)
     Return PK_ERR_TABLE
   End If
   ' the whole table must be inside the header region
   If nread < Long(64) + nSec * 128 Then
-    fclose(fp)
+    Fclose(fp)
     Return PK_ERR_TABLE
   End If
   ' parse entries
@@ -143,7 +143,7 @@ End Function
 ' Close the open pack (idempotent).
 Public Sub PkClose()
   If Not IsNull(g_pkFp) Then
-    fclose(g_pkFp)
+    Fclose(g_pkFp)
     g_pkFp = 0
   End If
   g_pkCount = 0
@@ -213,10 +213,10 @@ Public Function PkReadSection(i As Integer, buf As Pointer, cap As Long, ByRef o
   If sz = 0 Then
     Return PK_OK
   End If
-  If fseek(g_pkFp, g_pkOffsets(i), 0) <> 0 Then
+  If Fseek(g_pkFp, g_pkOffsets(i), 0) <> 0 Then
     Return PK_ERR_SEEK
   End If
-  Dim n As Long = fread(buf, 1, sz, g_pkFp)
+  Dim n As Long = Fread(buf, 1, sz, g_pkFp)
   If n <> sz Then
     Return PK_ERR_SEEK
   End If

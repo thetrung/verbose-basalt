@@ -54,8 +54,8 @@ Private Sub TPutName(buf As Pointer, pos As Integer, name As Pointer)
 End Sub
 
 Private Sub TWriteAt(fp As Pointer, offset As Long, data As Pointer, n As Long)
-  fseek(fp, offset, 0)
-  fwrite(data, 1, n, fp)
+  Fseek(fp, offset, 0)
+  Fwrite(data, 1, n, fp)
 End Sub
 
 ' Build the synthetic pack: vocab.json at 512, tokenizer.json at 1024.
@@ -89,7 +89,7 @@ Private Sub TBuildPack(path As Pointer)
   TWriteAt(fp, 192, AddressOf(e1(0)), 128)
   TWriteAt(fp, 512, g_vjJson, vjLen)
   TWriteAt(fp, 1024, g_tjJson, tjLen)
-  fclose(fp)
+  Fclose(fp)
 End Sub
 
 ' --- detok output helpers ---

@@ -51,8 +51,8 @@ Private Sub TPutName(buf As Pointer, pos As Integer, name As Pointer)
 End Sub
 
 Private Sub TWriteAt(fp As Pointer, offset As Long, data As Pointer, n As Long)
-  fseek(fp, offset, 0)
-  fwrite(data, 1, n, fp)
+  Fseek(fp, offset, 0)
+  Fwrite(data, 1, n, fp)
 End Sub
 
 Private Sub TBuildPack()
@@ -85,7 +85,7 @@ Private Sub TBuildPack()
   TWriteAt(fp, 192, AddressOf(e1(0)), 128)
   TWriteAt(fp, 512, g_svocab, vjLen)
   TWriteAt(fp, 1024, g_stj, tjLen)
-  fclose(fp)
+  Fclose(fp)
 End Sub
 
 Private Function TSetup() As Integer

@@ -52,8 +52,8 @@ Private Sub TPutName(buf As Pointer, pos As Integer, name As Pointer)
 End Sub
 
 Private Sub TWriteAt(fp As Pointer, offset As Long, data As Pointer, n As Long)
-  fseek(fp, offset, 0)
-  fwrite(data, 1, n, fp)
+  Fseek(fp, offset, 0)
+  Fwrite(data, 1, n, fp)
 End Sub
 
 Private Sub TBuildChatPack()
@@ -86,7 +86,7 @@ Private Sub TBuildChatPack()
   TWriteAt(fp, 192, AddressOf(e1(0)), 128)
   TWriteAt(fp, 512, g_chatVocab, vjLen)
   TWriteAt(fp, 1024, g_chatTj, tjLen)
-  fclose(fp)
+  Fclose(fp)
 End Sub
 
 ' --- environment ---

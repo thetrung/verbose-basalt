@@ -42,8 +42,8 @@ Private Sub TPutName(buf As Pointer, pos As Integer, name As Pointer)
 End Sub
 
 Private Sub TWriteAt(fp As Pointer, offset As Long, data As Pointer, n As Long)
-  fseek(fp, offset, 0)
-  fwrite(data, 1, n, fp)
+  Fseek(fp, offset, 0)
+  Fwrite(data, 1, n, fp)
 End Sub
 
 ' Build a three-section synthetic pack. Sections sit at compact offsets (the
@@ -98,7 +98,7 @@ Private Sub TBuildPack(path As Pointer)
     zi = zi + 1
   End While
   TWriteAt(fp, 2048, AddressOf(z(0)), 200)
-  fclose(fp)
+  Fclose(fp)
 End Sub
 
 ' =============================================================================
@@ -172,21 +172,21 @@ Test "pack: rejects wrong magic / version / missing file"
   Dim fp As Pointer = Fopen(g_packPath, "r+b")
   Dim b(2) As Byte
   b(0) = 67                                ' was 66 ('B')
-  fseek(fp, 0, 0)
-  fwrite(AddressOf(b(0)), 1, 1, fp)
-  fclose(fp)
+  Fseek(fp, 0, 0)
+  Fwrite(AddressOf(b(0)), 1, 1, fp)
+  Fclose(fp)
   Assert PkOpen(g_packPath) = PK_ERR_MAGIC
   ' restore magic, then break the version (u32 at offset 8 -> 3)
   fp = Fopen(g_packPath, "r+b")
   b(0) = 66
   b(1) = 0
-  fseek(fp, 0, 0)
-  fwrite(AddressOf(b(0)), 1, 1, fp)
+  Fseek(fp, 0, 0)
+  Fwrite(AddressOf(b(0)), 1, 1, fp)
   b(0) = 3
   b(1) = 0
-  fseek(fp, 8, 0)
-  fwrite(AddressOf(b(0)), 1, 2, fp)
-  fclose(fp)
+  Fseek(fp, 8, 0)
+  Fwrite(AddressOf(b(0)), 1, 2, fp)
+  Fclose(fp)
   Assert PkOpen(g_packPath) = PK_ERR_VERSION
   ' missing file
   Assert PkOpen("/tmp/vb_pack_does_not_exist.basalt") = PK_ERR_OPEN
