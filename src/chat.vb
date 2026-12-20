@@ -2721,16 +2721,18 @@ Public Function ChatStreamRun(pumpCb As FuncPtr(arg As Pointer) As Integer, pump
   Dim n0 As Long = 0
   Dim h As Long = EngRegisterPrompt(g_stOpts, g_stPrompt, g_stPromptLen, ByRef n0)
   If h > 0 Then
-    ' the unset max_tokens' clip settles from the engine's count (python's
-    ' PromptText.settle): the room the context leaves after the prompt
-    If g_stOpts.clip = 1 Then
-      Dim roomL As Long = EngReadyCtx() - 8 - n0
-      If roomL < 1 Then
-        h = 0    ' no room at all: the GENT path's own ERR surfaces it
-      Else
-        If roomL < g_stOpts.maxNew Then
-          g_stOpts.maxNew = roomL
-        End If
+    ' The room the context leaves after the prompt settles the answer cap —
+    ' for an explicit max_tokens alike (qwen4-fast clamps unconditionally:
+    ' serve.py min(max_tokens, max_seq - prompt - margin)). An explicit cap
+    ' larger than the room used to reach the engine untouched and come back
+    ' context_overflow, ending the stream without a finish_reason (OpenCode
+    ' retried forever); the engine's own count n0 is the truth here.
+    Dim roomL As Long = EngReadyCtx() - 8 - n0
+    If roomL < 1 Then
+      h = 0    ' no room at all: the GENT path's own ERR surfaces it
+    Else
+      If roomL < g_stOpts.maxNew Then
+        g_stOpts.maxNew = roomL
       End If
     End If
   End If
