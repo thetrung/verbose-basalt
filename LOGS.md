@@ -192,6 +192,50 @@ GUARDS.md is the authoritative thinking-guard port plan.
   asserted on the wire. Suite 10/10 ×3 green. NOT yet live: the running
   :8080 vb serve is the pre-merge binary — a restart picks it up.
 
+## Bonsai-2.5 Q2_0 CUDA kernel (2026-12-15; full state: see SESSION_STATES)
+
+Full up-to-date state (incl. 2026-12-16):
+`~/Documents/bonsai-2.5/SESSION_STATES/2026-12-16_bonsai-q2-0-basalt-port.md`
+(read that file first when resuming; this section is a pointer, not the
+source of truth).
+
+- [x] Goal: run bonsai-2.5 (dense 27B, ternary PTQ1_0/Q2_0) on basalt's
+  dense path with continuous batching. Preserve 6.23 GB footprint (fits
+  16 GB RTX 5060 Ti with KV).
+- [x] Architecture: new Format::Q2_0 in window_gemm, CUDA kernel
+  dequantizes 18-byte blocks (fp16 scale + 16 code bytes) in-register,
+  maps codes {0,1,2,3} → {-1,0,+1,+2}, runs mma m16n8k16 against bf16
+  activations. Weights are Hadamard-folded (W_f = W·D·H, block-1024
+  Walsh-Hadamard, ±1 signs) — the runtime must apply D then H to each
+  linear's input; the embedding needs the inverse (H then D) at load.
+- [x] Conversion pipeline fixed (prism prefix, type 143 → Q2_0, regex
+  module) and pack converted to /tmp/bonsai-2.5.basalt (7.443 GiB,
+  BASALTMF format — NOT GGUF).
+- [x] 2026-12-16: Q2_0 K-dim verification resolved — all 402 Q2_0 tensors
+  have K ∈ {5120, 6144, 17408}, every one a multiple of 512, so the
+  CH=512 kernel chunk size is valid for the whole model (CB=144, P=9,
+  16-byte-aligned staging).
+- [ ] Kernel bugs diagnosed but not yet fixed: (1) staging drops 4
+  bytes/row at CH=128 (CB=36 not 16-aligned) — fixed by CH=512;
+  (2) dequant reads linearly while staging swizzles (swz() must return 0
+  for Q2_0); (3) mma mapping ignores thread column c (code byte is 4c+s,
+  not s). Correct a0–a3 mapping derived and cross-checked vs the Q8
+  branch (in the session state file).
+- [ ] Q2_0 kernel is dead code: window_gemm_q2_0.cu is NOT in
+  CMakeLists.txt (window_gemm lib = window_gemm.cu/_f8.cu/_nvfp4.cu only)
+  and kernel_for() has no Q2_0 case (falls through to NVFP4). Never
+  runtime-compiled.
+- [ ] Open: CMake + kernel_for wiring, build, Hadamard metadata parse in
+  qwen35 adapter plan_load, transform kernel (D + block-1024 Walsh-
+  Hadamard) hooked into wnorm/wact, embedding dequant+inverse → BF16 at
+  load, set_gdn_v_perm for ssm_out, then run + benchmark vs llama.cpp.
+- Note: all basalt changes uncommitted (8 modified + window_gemm_q2_0.cu
+  untracked); do not push without approval. Do NOT restart the :8080
+  llama-server (it serves the active session). GGUF toolchain for
+  extracting/merging/modifying bonsai GGUFs:
+  ~/Documents/bonsai-2.5/QLoRA/scripts/ (lattice_merge.py, exporter.py,
+  parse_gguf.py, dump_gguf_meta*.py, extract_meta2.py, …).
+
 ## Open items
 
 - vb production re-swap gate: P1 parity (parking, sleep/wake, slots,
